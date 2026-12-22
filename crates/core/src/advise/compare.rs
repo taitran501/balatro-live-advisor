@@ -280,7 +280,7 @@ pub(super) fn race_by_round<T: Send + Sync>(
     lost_outright: bool,
 ) -> Race<T> {
     let sample = |c: usize, rounds: std::ops::Range<usize>| rounds.map(|i| sample_round(c, i)).collect();
-    race_with(n, first, max, budget, sample, value, secondary, tie_order, lost_outright, None, std::thread::available_parallelism().map_or(4, |c| c.get()))
+    race_with(n, first, max, budget, sample, value, secondary, tie_order, lost_outright, None, crate::progress::threads())
 }
 
 /// `race`, where option `keep` (the status quo: changing nothing) is never cut by the budget:

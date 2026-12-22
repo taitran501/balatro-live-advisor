@@ -1,6 +1,7 @@
 //! `balatro-advisor ui`: a local page that re-analyses the run whenever the game saves.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -11,6 +12,18 @@ use balatro_advisor::progress::{self, Progress};
 use balatro_advisor::{gold, save};
 
 const PAGE: &str = include_str!("ui.html");
+/// Shows the page in Vietnamese, with the game's own names (`/api/names`)
+const VI: &str = include_str!("vi.js");
+
+/// The app (`run`'s `exit_unwatched`) ends itself this long after its window closed, or after
+/// the last time any page asked for the analysis: a hidden window asks rarely, a sleeping one
+/// not at all, so the second one is long.
+const EXIT_CLOSED_S: u32 = 20;
+const EXIT_UNSEEN_S: u32 = 3 * 3600;
+
+/// How often the save is looked at (its time only: a new one shows within this and the time it
+/// takes to settle)
+const SAVE_POLL: Duration = Duration::from_millis(100);
 
 /// The time limit a blind's quick pass answers by (`ui --deadline`), when none is given: the
 /// owner's call (2026-11-23: "go with 30s"; 97% of the quick passes in a blind logged
@@ -18,6 +31,7 @@ const PAGE: &str = include_str!("ui.html");
 /// in a blind. A shop's or an open pack's first answer is its first ranking, shown within seconds
 /// (`advise::FirstSink`), and a full pass only adds to an answer on screen, so it runs on until a
 /// newer state stops it (Best play decided there replaces the quick pass's)
+#[allow(dead_code)] // the app has its own
 pub const DEFAULT_DEADLINE_S: Option<f64> = Some(30.0);
 
 #[derive(Default)]
@@ -26,17 +40,35 @@ struct Shared {
     /// JSON body served at /api/analysis
     body: String,
     busy: bool,
+    /// `body` is for a state the game has left (or a plan since changed): its answer is being worked out
+    outdated: bool,
     /// The analysis running, and since when
     running: Option<(Progress, Instant)>,
     /// Shop options ticked "as if bought" (labels), and a counter that changes with them
     plan: Vec<String>,
     plan_version: u64,
+    /// Whether the page shows the details (`/api/window`): the small view needs no more of a hand
+    /// than its quick pass
+    details: bool,
     /// The time limit a blind's quick pass answers by (`ui --deadline`, `DEFAULT_DEADLINE_S`)
     deadline: Option<Duration>,
 }
 
-pub fn run(save_dir: PathBuf, profile: u8, port: u16, open: bool, deadline: Option<Duration>) -> Result<()> {
+pub fn run(save_dir: PathBuf, profile: u8, port: u16, open: bool, deadline: Option<Duration>, exit_unwatched: bool) -> Result<()> {
     lower_priority();
+    // Seconds left before the app ends itself: counted down each second, not read off a clock,
+    // so a computer waking from sleep doesn't find them all gone
+    let left = Arc::new(AtomicU32::new(EXIT_UNSEEN_S));
+    if exit_unwatched {
+        let left = left.clone();
+        std::thread::spawn(move || {
+            while left.load(Ordering::Relaxed) > 0 {
+                std::thread::sleep(Duration::from_secs(1));
+                let _ = left.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |s| s.checked_sub(1));
+            }
+            std::process::exit(0);
+        });
+    }
     let shared = Arc::new(Mutex::new(Shared { body: r#"{"status":"starting"}"#.into(), deadline, ..Default::default() }));
 
     let beat_dir = save_dir.clone();
@@ -64,6 +96,11 @@ pub fn run(save_dir: PathBuf, profile: u8, port: u16, open: bool, deadline: Opti
             let mut last_plan = 0u64;
             // The real state's analysis, reused when only the plan changes
             let mut real: Option<(save::RunState, advise::Analysis, Option<gold::GoldReport>)> = None;
+            // A hand answered by its quick pass alone: the full one runs once the page shows the details
+            let mut owed = false;
+            // The run a full analysis has finished on: its build is known (the outlook, which the
+            // small view shows on through the run's hands)
+            let mut known_run: Option<String> = None;
             let stamp = || {
                 let p = save::run_path(&save_dir, profile);
                 let m = std::fs::metadata(&p).and_then(|m| m.modified()).ok();
@@ -91,12 +128,17 @@ pub fn run(save_dir: PathBuf, profile: u8, port: u16, open: bool, deadline: Opti
             };
             loop {
                 let m = Some(stamp());
-                let (plan, plan_v) = {
+                let (plan, plan_v, details) = {
                     let s = shared.lock().unwrap();
-                    (s.plan.clone(), s.plan_version)
+                    (s.plan.clone(), s.plan_version, s.details)
                 };
-                if m == last && plan_v != last_plan {
+                let due = owed && details;
+                if m == last && plan_v != last_plan && !due {
                     last_plan = plan_v;
+                    // (a hand's quick answer has no options to tick)
+                    if real.is_none() {
+                        shared.lock().unwrap().busy = false;
+                    }
                     if let Some((r, a, g)) = &real {
                         shared.lock().unwrap().busy = true;
                         let mut stale = (newer(m.as_ref().and_then(|x| x.1), last_fp.clone().unwrap_or_default()), plan_changed_from(plan_v));
@@ -104,13 +146,14 @@ pub fn run(save_dir: PathBuf, profile: u8, port: u16, open: bool, deadline: Opti
                         let mut s = shared.lock().unwrap();
                         if let Some(body) = body {
                             s.body = body;
+                            s.outdated = s.plan_version != plan_v;
                             s.version += 1;
                         }
                         s.busy = false;
                     }
                     continue;
                 }
-                if m != last {
+                if m != last || due {
                     std::thread::sleep(Duration::from_millis(150));
                     let settled = Some(stamp());
                     if settled != m {
@@ -130,11 +173,14 @@ pub fn run(save_dir: PathBuf, profile: u8, port: u16, open: bool, deadline: Opti
                     }
                     // Reordering your hand changes the file but not the run: skip those.
                     let loaded = save::load(&save_path, data);
+                    // (its quick answer is on the page: straight on to the full one)
+                    let mut answered = false;
                     if let Ok(r) = &loaded {
                         let fp = fingerprint(r);
-                        if last_fp.as_deref() == Some(fp.as_str()) && !plan_changed {
+                        answered = due && last_fp.as_deref() == Some(fp.as_str());
+                        if last_fp.as_deref() == Some(fp.as_str()) && !plan_changed && !due {
                             shared.lock().unwrap().busy = false;
-                            std::thread::sleep(Duration::from_millis(400));
+                            std::thread::sleep(SAVE_POLL);
                             continue;
                         }
                         if last_fp.as_deref() != Some(fp.as_str()) {
@@ -144,21 +190,45 @@ pub fn run(save_dir: PathBuf, profile: u8, port: u16, open: bool, deadline: Opti
                             }
                         }
                         last_fp = Some(fp);
+                        shared.lock().unwrap().outdated = !answered;
                     }
+                    owed = false;
                     let body = match loaded {
                         Ok(r) => {
                             let g = gold::load(&save_dir, profile, data).ok();
                             // In a blind, the quick pass first: what the play needs, in a second or
                             // two (`Options::quick`), shown while the full analysis works out the rest
-                            // (the dig list, the outlook), which takes far longer and is often
-                            // overtaken by your next play
-                            if r.screen.in_blind() && plan.is_empty() {
+                            // (the dig list, the outlook), which takes far longer, is often
+                            // overtaken by your next play, and shows in the details alone: with the
+                            // small view up it waits until you open them (`owed`). So it does before
+                            // a boss there's nothing to choose about (`advise::only_to_play`)
+                            let known = known_run.as_deref() == Some(r.seed.as_str());
+                            let quick = r.screen.in_blind() || known && !details && advise::only_to_play(&r);
+                            if quick && plan.is_empty() && !answered {
                                 let stale = newer(m.as_ref().and_then(|x| x.1), last_fp.clone().unwrap_or_default());
+                                pace(&r, true);
                                 match stoppable(&shared, &r, "quick", stale, |p| advise::analyze(&r, data, g.as_ref(), &Options { progress: Some(p), quick: true, ..Default::default() })) {
                                     Ok(Some(a)) => {
                                         let mut s = shared.lock().unwrap();
-                                        s.body = serde_json::json!({ "status": "ok", "analysis": a, "gold": g, "partial": true }).to_string();
+                                        // (cut short by its time limit, the full pass may still find a
+                                        // better play; and a run's first one finds its build)
+                                        let settled = a.time_limit.is_none() && a.best_play.as_ref().is_none_or(|b| b.time_limit.is_none());
+                                        let rest = !s.details && settled && known;
+                                        s.body = answer(&r, &a, g.as_ref(), serde_json::json!({ "partial": true, "resting": rest }));
+                                        s.outdated = false;
                                         s.version += 1;
+                                        if rest {
+                                            s.busy = false;
+                                            drop(s);
+                                            if let Some(k) = &keep {
+                                                let _ = std::fs::remove_file(k);
+                                            }
+                                            if let Some(t) = tracker.as_mut() {
+                                                t.observe(Some(&r), current_odds(&a));
+                                            }
+                                            (owed, real) = (true, None);
+                                            continue;
+                                        }
                                     }
                                     Ok(None) => {
                                         if let Some(k) = &keep {
@@ -176,13 +246,15 @@ pub fn run(save_dir: PathBuf, profile: u8, port: u16, open: bool, deadline: Opti
                             // analysis has it (`advise::FirstSink`: the options whose numbers are
                             // final once the joker pool is screened), the full analysis replacing it
                             let first = (!r.screen.in_blind() && plan.is_empty()).then(|| {
-                                let (shared, g) = (shared.clone(), g.clone());
+                                let (shared, g, r) = (shared.clone(), g.clone(), r.clone());
                                 advise::FirstSink(Arc::new(move |a| {
                                     let mut s = shared.lock().unwrap();
-                                    s.body = serde_json::json!({ "status": "ok", "analysis": a, "gold": g, "partial": true, "first": true }).to_string();
+                                    s.body = answer(&r, &a, g.as_ref(), serde_json::json!({ "partial": true, "first": true }));
+                                    s.outdated = false;
                                     s.version += 1;
                                 }))
                             });
+                            pace(&r, false);
                             let analysed = stoppable(&shared, &r, "full", stale, |p| advise::analyze(&r, data, g.as_ref(), &Options { progress: Some(p), first, ..Default::default() }));
                             match analysed {
                                 Ok(Some(a)) => {
@@ -190,9 +262,9 @@ pub fn run(save_dir: PathBuf, profile: u8, port: u16, open: bool, deadline: Opti
                                         let _ = std::fs::remove_file(k);
                                     }
                                     if let Some(t) = tracker.as_mut() {
-                                        let p = a.blinds.iter().find(|b| b.state == "Current").and_then(|b| b.p_win);
-                                        t.observe(Some(&r), p);
+                                        t.observe(Some(&r), current_odds(&a));
                                     }
+                                    known_run = Some(r.seed.clone());
                                     // Ticked options bought for real, or no longer on offer, drop out
                                     let plan: Vec<String> = plan.into_iter().filter(|l| a.options.iter().any(|o| &o.label == l)).collect();
                                     {
@@ -235,10 +307,11 @@ pub fn run(save_dir: PathBuf, profile: u8, port: u16, open: bool, deadline: Opti
                     };
                     let mut s = shared.lock().unwrap();
                     s.body = body;
+                    s.outdated = s.plan_version != plan_v;
                     s.version += 1;
                     s.busy = false;
                 }
-                std::thread::sleep(Duration::from_millis(400));
+                std::thread::sleep(SAVE_POLL);
             }
         });
     }
@@ -252,8 +325,13 @@ pub fn run(save_dir: PathBuf, profile: u8, port: u16, open: bool, deadline: Opti
     if open {
         open_window(&url);
     }
+    // The game's "high contrast cards" setting picks its suit palette; its settings are read again
+    // only when they change (the page asks several times a second)
+    let settings = beat_dir.join("settings.jkr");
+    let mut contrast: (Option<SystemTime>, bool) = (None, false);
     for mut req in server.incoming_requests() {
-        let path = req.url().split('?').next().unwrap_or("/").to_string();
+        let (path, have) = req.url().split_once('?').map_or((req.url(), ""), |(p, q)| (p, q));
+        let (path, have) = (path.to_string(), have.strip_prefix("have=").unwrap_or("").to_string());
         let resp = match path.as_str() {
             // The ticked "as if bought" options: a JSON list of option labels
             "/api/plan" => {
@@ -265,10 +343,22 @@ pub fn run(save_dir: PathBuf, profile: u8, port: u16, open: bool, deadline: Opti
                         s.plan = plan;
                         s.plan_version += 1;
                         s.busy = true;
+                        s.outdated = true;
                         tiny_http::Response::from_string("ok")
                     }
                     Err(e) => tiny_http::Response::from_string(format!("bad plan: {e}")).with_status_code(400),
                 }
+            }
+            // Which view the page shows: its window's size, and whether it stays above the game
+            "/api/window" => {
+                let mut view = String::new();
+                let _ = std::io::Read::read_to_string(req.as_reader(), &mut view);
+                shared.lock().unwrap().details = view != "small";
+                // Only the window this server opened is its to place, not another copy's of the same title.
+                if open {
+                    place_window(view == "small");
+                }
+                tiny_http::Response::from_string("ok")
             }
             // "Let it finish": the pass running goes on past its time limit
             "/api/more" => {
@@ -279,7 +369,24 @@ pub fn run(save_dir: PathBuf, profile: u8, port: u16, open: bool, deadline: Opti
             }
             "/" => tiny_http::Response::from_string(PAGE)
                 .with_header(header("Content-Type", "text/html; charset=utf-8")),
+            "/vi.js" => tiny_http::Response::from_string(VI)
+                .with_header(header("Content-Type", "text/javascript; charset=utf-8")),
+            // What the game calls everything, from the player's own install
+            "/api/names" => {
+                let t = balatro_advisor::describe::texts();
+                let body = serde_json::json!({
+                    "names": t.map(|t| t.names()).unwrap_or_default(),
+                    "bosses": t.map(|t| t.boss_effects()).unwrap_or_default(),
+                });
+                tiny_http::Response::from_string(body.to_string()).with_header(header("Content-Type", "application/json"))
+            }
+            // The page closed (or reloads: then it asks again at once)
+            "/api/bye" => {
+                left.store(EXIT_CLOSED_S, Ordering::Relaxed);
+                tiny_http::Response::from_string("ok")
+            }
             "/api/analysis" => {
+                left.store(EXIT_UNSEEN_S, Ordering::Relaxed);
                 let s = shared.lock().unwrap();
                 // Heartbeat from the advisor-live mod: tells a running game from a closed or crashed one.
                 let seen = std::fs::metadata(beat_dir.join(profile.to_string()).join("live.beat"))
@@ -287,18 +394,21 @@ pub fn run(save_dir: PathBuf, profile: u8, port: u16, open: bool, deadline: Opti
                     .ok()
                     .and_then(|t| SystemTime::now().duration_since(t).ok())
                     .map_or("null".to_string(), |d| d.as_secs().to_string());
-                // The game's "high contrast cards" setting picks its suit palette.
-                let high_contrast = balatro_advisor::jkr::read(&beat_dir.join("settings.jkr"))
-                    .ok()
-                    .is_some_and(|v| v.get("colourblind_option").truthy());
+                let changed = std::fs::metadata(&settings).and_then(|m| m.modified()).ok();
+                if changed != contrast.0 {
+                    contrast = (changed, balatro_advisor::jkr::read(&settings).ok().is_some_and(|v| v.get("colourblind_option").truthy()));
+                }
+                let high_contrast = contrast.1;
                 // How far the analysis running has got: steps done of all, seconds so far
                 let running = s.running.as_ref().map_or("null".to_string(), |(p, t)| {
                     let deadline = p.deadline().map_or("null".to_string(), |d| format!("{:.0}", d.as_secs_f64()));
                     format!(r#"{{"steps":{},"of":{},"secs":{},"deadline":{deadline}}}"#, p.steps_done(), progress::STEPS, t.elapsed().as_secs())
                 });
+                // (the answer itself only when the page hasn't got it yet)
+                let data = if have == format!("{boot}-{}", s.version) { "null" } else { s.body.as_str() };
                 let body = format!(
-                    r#"{{"boot":"{boot}","version":{},"busy":{},"running":{running},"game_seen_secs":{seen},"high_contrast":{high_contrast},"data":{}}}"#,
-                    s.version, s.busy, s.body
+                    r#"{{"boot":"{boot}","version":{},"busy":{},"fresh":{},"running":{running},"game_seen_secs":{seen},"high_contrast":{high_contrast},"data":{}}}"#,
+                    s.version, s.busy, !s.outdated, data
                 );
                 tiny_http::Response::from_string(body).with_header(header("Content-Type", "application/json"))
             }
@@ -307,6 +417,67 @@ pub fn run(save_dir: PathBuf, profile: u8, port: u16, open: bool, deadline: Opti
         let _ = req.respond(resp);
     }
     Ok(())
+}
+
+/// The chance to win the blind being played, as the analysis has it (for the calibration log)
+fn current_odds(a: &advise::Analysis) -> Option<f64> {
+    a.blinds.iter().find(|b| b.state == "Current").and_then(|b| b.p_win)
+}
+
+/// How much of the computer the next pass on `r` takes, the game running beside it: half its
+/// threads for what you're waiting for (a hand's first answer, a shop), a quarter for the pass
+/// that goes over a hand again while you play on. A shop is valued on fewer rounds
+/// (`advise::answer_sooner`), a hand never.
+fn pace(r: &save::RunState, quick: bool) {
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let blind = r.screen.in_blind();
+    progress::use_threads((threads / if blind && !quick { 4 } else { 2 }).max(2));
+    advise::answer_sooner(!blind);
+}
+
+/// What the page gets for an analysis: it, with what the small view says about the run beside it
+/// (the consumables you hold: which to use, and when), and `more` (how far along it is, the plan)
+fn answer(r: &save::RunState, a: &advise::Analysis, g: Option<&gold::GoldReport>, more: serde_json::Value) -> String {
+    let data = GameData::bundled();
+    let held: Vec<_> = r.consumables.iter().map(|c| serde_json::json!({ "key": c.key, "name": c.name, "set": c.set })).collect();
+    let mut body = serde_json::json!({
+        "status": "ok",
+        "analysis": a,
+        "gold": g,
+        "run": {
+            "seed": r.seed,
+            "round": r.round,
+            "free": free_items(r),
+            "held": held,
+            "slots": r.consumable_slots,
+            "last_used": r.last_tarot_planet.as_deref().map(|k| data.name(k)),
+            "observatory": r.vouchers.iter().any(|v| v == "v_observatory"),
+        },
+    });
+    if let (Some(b), serde_json::Value::Object(m)) = (body.as_object_mut(), more) {
+        b.extend(m);
+    }
+    body.to_string()
+}
+
+/// What the open shop gives for nothing (a Coupon or an edition tag, Astronomer): there's no
+/// reason to leave any of it. `kind` "joker" with what it sells back for (none if it's eternal:
+/// a coupon takes the price, not the sale, card.lua `Card:set_cost`), "pack" or "card" (a tarot,
+/// planet or spectral card; a playing card isn't here: one more in the deck can hurt); only
+/// those there's a slot for now, or that need none.
+fn free_items(r: &save::RunState) -> Vec<serde_json::Value> {
+    let Some(shop) = r.shop.as_ref() else { return vec![] };
+    let joker_room = (r.jokers.len() as i64) < r.joker_slots;
+    let card_room = (r.consumables.len() as i64) < r.consumable_slots;
+    let negative = |j: &save::JokerCard| j.edition == Some(balatro_advisor::model::Edition::Negative);
+    let jokers = shop.jokers.iter().filter(|j| j.cost == 0 && (joker_room || negative(j)));
+    let packs = shop.boosters.iter().filter(|c| c.cost == 0);
+    let cards = shop.other_cards.iter().filter(|c| c.cost == 0 && (c.set == "Planet" || card_room && matches!(c.set.as_str(), "Tarot" | "Spectral")));
+    jokers
+        .map(|j| serde_json::json!({ "kind": "joker", "key": j.key, "name": j.name, "sell": (!j.eternal).then_some(j.sell_value) }))
+        .chain(packs.map(|c| serde_json::json!({ "kind": "pack", "key": c.key, "name": c.name })))
+        .chain(cards.map(|c| serde_json::json!({ "kind": "card", "key": c.key, "name": c.name })))
+        .collect()
 }
 
 /// The page's JSON for a state: the analysis as it is, or with the ticked options already
@@ -322,19 +493,20 @@ fn planned_body(
     stale: impl FnMut() -> bool + Send,
 ) -> Option<String> {
     if plan.is_empty() {
-        return Some(serde_json::json!({ "status": "ok", "analysis": a, "gold": g }).to_string());
+        return Some(answer(r, a, g, serde_json::json!({})));
     }
     let (state, notes) = balatro_advisor::plan::apply(r, a, data, plan);
+    pace(&state, false);
     let planned = stoppable(shared, &state, "planned", stale, |p| advise::analyze(&state, data, g, &Options { progress: Some(p), ..Default::default() }));
     Some(match planned {
-        Ok(Some(p)) => serde_json::json!({ "status": "ok", "analysis": p, "gold": g, "plan": { "items": plan, "notes": notes } }).to_string(),
+        Ok(Some(p)) => answer(&state, &p, g, serde_json::json!({ "plan": { "items": plan, "notes": notes } })),
         Ok(None) => return None,
-        Err(_) => serde_json::json!({ "status": "ok", "analysis": a, "gold": g, "plan": { "items": plan, "notes": ["the planned state crashed the analysis; showing the real one"] } }).to_string(),
+        Err(_) => answer(r, a, g, serde_json::json!({ "plan": { "items": plan, "notes": ["the planned state crashed the analysis; showing the real one"] } })),
     })
 }
 
 /// Runs an analysis of `run` (`analyse`, given its `Progress`) while a watcher thread checks
-/// every 400 ms whether it went stale (`stale`: the game wrote another state, the plan
+/// every `SAVE_POLL` whether it went stale (`stale`: the game wrote another state, the plan
 /// changed) and then stops it. `pass` names it in the log. `Ok(None)` when it was stopped, `Err` when it crashed. The page
 /// shows how far it got (`Shared::running`); each one is logged (`log_timing`).
 fn stoppable(
@@ -352,7 +524,7 @@ fn stoppable(
     let out = std::thread::scope(|s| {
         s.spawn(|| {
             while !done.load(std::sync::atomic::Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(400));
+                std::thread::sleep(SAVE_POLL);
                 if !done.load(std::sync::atomic::Ordering::Relaxed) && stale() {
                     p.stop();
                     return;
@@ -468,27 +640,139 @@ fn fingerprint(r: &save::RunState) -> String {
 
 /// The analysis runs at a lower CPU priority (nice 10), so a long one doesn't slow the game or
 /// anything else on the machine: it gets what they leave. Threads started after this inherit
-/// it (Linux sets it per thread).
+/// it (Linux sets it per thread). On Windows the whole process runs below normal.
 fn lower_priority() {
     #[cfg(unix)]
     // SAFETY: setpriority only reads its arguments
     unsafe {
         libc::setpriority(libc::PRIO_PROCESS, 0, 10);
     }
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentProcess() -> *mut std::ffi::c_void;
+            fn SetPriorityClass(process: *mut std::ffi::c_void, class: u32) -> i32;
+            fn SetProcessInformation(process: *mut std::ffi::c_void, class: i32, info: *const PowerThrottling, size: u32) -> i32;
+        }
+        #[repr(C)]
+        struct PowerThrottling {
+            version: u32,
+            control: u32,
+            state: u32,
+        }
+        const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x4000;
+        // SAFETY: a pseudo-handle to this process, which needs no closing
+        unsafe {
+            SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
+            // Windows keeps a process without a window on the power-saving cores, even with the
+            // fast ones idle, which doubles the time to an answer. Controlling execution speed (1)
+            // with its state off asks it not to; the priority still lets the game go first
+            const PROCESS_POWER_THROTTLING: i32 = 4;
+            let off = PowerThrottling { version: 1, control: 1, state: 0 };
+            SetProcessInformation(GetCurrentProcess(), PROCESS_POWER_THROTTLING, &off, std::mem::size_of::<PowerThrottling>() as u32);
+        }
+    }
+}
+
+#[cfg(windows)]
+type Hwnd = *mut std::ffi::c_void;
+
+/// The page's app window, by its title in either language. A browser tab isn't found by it.
+#[cfg(windows)]
+fn find_window() -> Option<Hwnd> {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn FindWindowW(class: *const u16, title: *const u16) -> Hwnd;
+    }
+    ["Trợ lý Balatro", "Balatro Advisor"].into_iter().find_map(|title| {
+        let title: Vec<u16> = title.encode_utf16().chain([0]).collect();
+        // SAFETY: the title is zero-terminated and outlives the call
+        let window = unsafe { FindWindowW(std::ptr::null(), title.as_ptr()) };
+        (!window.is_null()).then_some(window)
+    })
+}
+
+/// Brings the app window already open to the front; false if there's none.
+#[cfg(windows)]
+#[allow(dead_code)] // the app's
+pub fn show_window() -> bool {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn ShowWindow(window: Hwnd, how: i32) -> i32;
+        fn SetForegroundWindow(window: Hwnd) -> i32;
+    }
+    const RESTORE: i32 = 9;
+    let Some(window) = find_window() else { return false };
+    // SAFETY: a window gone since it was found only makes the calls fail
+    unsafe {
+        ShowWindow(window, RESTORE);
+        SetForegroundWindow(window);
+    }
+    true
+}
+
+#[cfg(not(windows))]
+#[allow(dead_code)]
+pub fn show_window() -> bool {
+    false
+}
+
+/// The page's app window: `small` keeps it above the game (which fills the screen, borderless);
+/// with the details it's an ordinary one.
+#[cfg(windows)]
+fn place_window(small: bool) {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn SetWindowPos(window: Hwnd, after: Hwnd, x: i32, y: i32, width: i32, height: i32, flags: u32) -> i32;
+    }
+    const TOPMOST: isize = -1;
+    const NOT_TOPMOST: isize = -2;
+    const NO_MOVE_NO_ACTIVATE: u32 = 0x0002 | 0x0010;
+    // The window takes the page's title a moment after the page sets it
+    std::thread::spawn(move || {
+        for _ in 0..20 {
+            if let Some(window) = find_window() {
+                let (after, w, h) = if small { (TOPMOST, 330, 235) } else { (NOT_TOPMOST, 1150, 800) };
+                // SAFETY: a window gone since it was found only makes the call fail
+                unsafe { SetWindowPos(window, after as Hwnd, 0, 0, w, h, NO_MOVE_NO_ACTIVATE) };
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    });
+}
+
+#[cfg(not(windows))]
+fn place_window(_small: bool) {}
+
+/// Whether an advisor already answers on `port`.
+#[allow(dead_code)] // the app's
+pub fn running(port: u16) -> bool {
+    use std::io::{Read, Write};
+    let Ok(mut s) = std::net::TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_millis(500)) else { return false };
+    let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+    let mut answer = Vec::new();
+    let _ = s.write_all(format!("GET /api/analysis HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").as_bytes());
+    let _ = s.read_to_end(&mut answer);
+    String::from_utf8_lossy(&answer).contains(r#"{"boot":"#)
 }
 
 /// A chromeless app window (Edge `--app`: it comes with Windows). `start` finds Edge through
 /// App Paths, which a plain spawn doesn't search.
 #[cfg(windows)]
-fn open_window(url: &str) {
+pub fn open_window(url: &str) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000; // no console flashing up from the windowless app
     let _ = std::process::Command::new("cmd")
-        .args(["/C", "start", "", "msedge", &format!("--app={url}"), "--window-size=1150,1000"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .args(["/C", "start", "", "msedge", &format!("--app={url}"), "--window-size=330,235"])
         .spawn();
 }
 
 /// A chromeless app window (Chrome/Chromium `--app`), else the default browser.
 #[cfg(not(windows))]
-fn open_window(url: &str) {
+pub fn open_window(url: &str) {
     for browser in ["google-chrome", "chromium", "chromium-browser", "brave-browser"] {
         let ok = std::process::Command::new(browser)
             .arg(format!("--app={url}"))

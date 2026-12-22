@@ -103,10 +103,10 @@ pub(super) fn best_play(ctx: &Ctx, lr: &LongRun, spending: &Spending, tarots: &[
             let changed: Vec<(f64, Vec<Card>)> = kinds.iter().filter_map(|k| idx_of(k).map(|i| consumable::apply(effect, deck, &[i]))).filter(|d| d != deck).map(|d| (1.0, d)).collect();
             let earns = lr.deck_income(&changed, (0, 0, 0));
             let now_q = searched.and_then(|t| t.deck_long_earning(lr, 0.0, TARGET_SCREEN_ROUNDS, Some(earns))).unwrap_or(1.0).max(1.0);
-            let now_f = now(value::TAROT_ROUNDS);
+            let now_f = now(value::tarot_rounds());
             let quick = par_map(&kinds, |k| idx_of(k).map_or(0.0, |i| lr.deck_value_earning(&consumable::apply(effect, deck, &[i]), 0.0, TARGET_SCREEN_ROUNDS, earns)) - now_q);
             let likely: Vec<Card> = kinds.iter().zip(&quick).filter(|(_, g)| **g > compare::EQUAL).map(|(k, _)| *k).collect();
-            let full = par_map(&likely, |k| val(k, value::TAROT_ROUNDS).unwrap_or(0.0) - now_f);
+            let full = par_map(&likely, |k| val(k, value::tarot_rounds()).unwrap_or(0.0) - now_f);
             // and in the blinds still ahead in this ante (`value::Ahead::deck`), for the cards
             // whose Ante 8 worth passed (a budget: the screen is by that worth), against the same
             // deck the Ante 8 part is (its target, or your deck as it is when that's worth more)

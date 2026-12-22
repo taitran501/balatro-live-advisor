@@ -21,6 +21,22 @@ use super::{measured_p, shops_ahead, spec_rounds, three_wins, BOSS_REROLL_COST, 
 
 /// Deck changes are small, so they get more rounds than the rest (and the same seeds).
 pub(super) const TAROT_ROUNDS: usize = 300;
+
+/// `TAROT_ROUNDS`, or fewer for an answer that has to come while the game is being played
+/// (`super::answer_sooner`).
+pub(super) fn tarot_rounds() -> usize {
+    if super::sooner() { 100 } else { TAROT_ROUNDS }
+}
+
+/// `MONEY_ROUNDS`, or fewer for an answer that has to come while the game is being played.
+pub(super) fn money_rounds() -> usize {
+    if super::sooner() { 12 } else { MONEY_ROUNDS }
+}
+
+/// `WALKS`, or fewer for an answer that has to come while the game is being played.
+pub(super) fn walks() -> usize {
+    if super::sooner() { 600 } else { WALKS }
+}
 /// A board without a chips joker will likely find one by Ante 8: the typical find in deck
 /// projections is then a +60 Chips joker, so card chips (Bonus, Stone) aren't valued as if
 /// that gap stayed open.
@@ -111,7 +127,7 @@ pub(super) fn deck_dealt(decks: &[(f64, Vec<Card>)], k: usize, i: usize) -> usiz
     if decks.len() <= 1 || total <= 0.0 {
         return 0;
     }
-    let u = ((i as f64 + 0.5) / MONEY_ROUNDS as f64 + k as f64 / 3.0).fract() * total;
+    let u = ((i as f64 + 0.5) / money_rounds() as f64 + k as f64 / 3.0).fract() * total;
     let mut acc = 0.0;
     for (j, (w, _)) in decks.iter().enumerate() {
         acc += w.max(0.0);
@@ -1176,11 +1192,11 @@ impl<'a> LongRun<'a> {
             .collect();
         let pay = (self.run.money_per_hand, self.run.money_per_discard);
         let m = std::sync::Arc::new(match decks {
-            None => super::plain_round_cash(&b, &starts, MONEY_ROUNDS, self.ctx.opts.seed, pay),
+            None => super::plain_round_cash(&b, &starts, money_rounds(), self.ctx.opts.seed, pay),
             Some(d) => {
                 let seed = self.ctx.opts.seed;
                 let pairs: Vec<Paired> = d.iter().map(|(_, x)| pair_decks(&self.ctx.fresh_deck, x)).collect();
-                super::plain_round_cash_dealt(&b, &starts, MONEY_ROUNDS, seed, pay, Some(&|k, i| {
+                super::plain_round_cash_dealt(&b, &starts, money_rounds(), seed, pay, Some(&|k, i| {
                     let j = deck_dealt(d, k, i);
                     dealt_order(&d[j].1, &pairs[j], seed, k, i)
                 }))
@@ -2106,7 +2122,7 @@ impl<'a> LongRun<'a> {
         UsePrice {
             factor: 1.0 - (1.0 - hand) / (3.0 * self.antes_left),
             planets_share: (rounds - r) as f64 / rounds.max(1) as f64,
-            from: TAROT_ROUNDS + r * TARGET_MAX,
+            from: tarot_rounds() + r * TARGET_MAX,
             // a round's copy not made is gone: the leader is taken on a tie (D8)
             keeps: false,
         }
@@ -2418,7 +2434,7 @@ impl<'a> LongRun<'a> {
     /// chips, one-off money spent, money per ante held): its round scores, on more rounds
     /// than a board (deck changes are small).
     pub fn deck_stats(&self, d: &[Card], dollars: f64, money_once: f64, income: f64) -> crate::sim::Stats {
-        self.deck_stats_n(d, dollars, money_once, income, TAROT_ROUNDS)
+        self.deck_stats_n(d, dollars, money_once, income, tarot_rounds())
     }
 
     /// `deck_stats` on `rounds` rounds (fewer for a quick screen)
@@ -2475,7 +2491,7 @@ impl<'a> LongRun<'a> {
 
     /// Your deck projected on the first `rounds` rounds (`deck_base`'s when they're as many)
     fn deck_base_on(&self, rounds: usize) -> crate::sim::Stats {
-        if rounds == TAROT_ROUNDS {
+        if rounds == tarot_rounds() {
             return self.deck_base().clone();
         }
         let cached = self.deck_base_n.lock().unwrap().get(&rounds).cloned();
@@ -2521,7 +2537,7 @@ impl<'a> LongRun<'a> {
     pub fn deck_value_with_planets(&self, d: &[Card], money_once: f64, planets: f64) -> f64 {
         let base = self.deck_base().clone();
         let income = self.deck_income(&[(1.0, d.to_vec())], (0, 0, 0));
-        self.value_against(d, money_once, TAROT_ROUNDS, 0, &base, Some(planets), (0, 0, 0), income)
+        self.value_against(d, money_once, tarot_rounds(), 0, &base, Some(planets), (0, 0, 0), income)
     }
 
     /// `planets`: what its Blue Seal cards make (`None`: `seal_planets`); `more`: hand size,
@@ -2668,7 +2684,7 @@ impl<'a> LongRun<'a> {
     /// hold later, each on its share of the rounds, never worth less than your deck as it is (it
     /// needn't be used)
     pub fn use_or_keep(&self, now: &[Vec<Card>], kept: &[Vec<Card>]) -> UseOrKeep {
-        let on = |decks: &[Vec<Card>]| self.deck_rounds(decks, 0.0, 0..TAROT_ROUNDS, None, 1.0).0;
+        let on = |decks: &[Vec<Card>]| self.deck_rounds(decks, 0.0, 0..tarot_rounds(), None, 1.0).0;
         let (n, k, b) = (on(now), on(kept), on(std::slice::from_ref(&self.ctx.fresh_deck)));
         let (k, hands) = if mean(&k) > mean(&b) { (k, kept.len()) } else { (b, 1) };
         let ratio = (mean(&n) / mean(&k).max(1e-9)).max(1e-9).ln();
@@ -4411,12 +4427,12 @@ pub(super) fn money_walks(lr: &LongRun, pool: &[Candidate], kept_as: &Kept, now:
         }
     }
     if let Some((_, p)) = paid {
-        p.iter_mut().flatten().for_each(|x| *x /= (WALKS / 2) as f64);
+        p.iter_mut().flatten().for_each(|x| *x /= (walks() / 2) as f64);
     }
     if let Some(b) = by_shop {
-        b.iter_mut().for_each(|x| *x = now + *x / (WALKS / 2) as f64);
+        b.iter_mut().for_each(|x| *x = now + *x / (walks() / 2) as f64);
     }
-    now + best.map_or(0.0, |b| b.1) / (WALKS / 2) as f64
+    now + best.map_or(0.0, |b| b.1) / (walks() / 2) as f64
 }
 
 /// `money_walks`' policies tried: the best one's totals on the walks it's chosen on and on those
@@ -4574,7 +4590,7 @@ pub(super) fn walk_policies(lr: &LongRun, pool: &[Candidate], kept_as: &Kept, no
         tried_shop.clear();
         tried_shop.resize(in_shop as usize + future, 0.0);
         let (mut capped_here, mut capped_ahead) = (false, false);
-        for walk in 0..WALKS {
+        for walk in 0..walks() {
             let mut m = money;
             let mut rent = from.rent;
             // (what a round pays on the board the walk holds besides its reward and interest: the

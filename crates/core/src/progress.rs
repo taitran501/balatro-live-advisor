@@ -454,6 +454,9 @@ struct Pool {
     n_threads: usize,
     state: Mutex<PoolState>,
     cv: Condvar,
+    /// Where the workers past `use_threads` wait: apart from the idle ones, so waking one of those
+    /// for a job never wakes one that may not take it
+    resting: Condvar,
 }
 
 struct PoolState {
@@ -512,6 +515,35 @@ impl Job {
 
 static POOL: OnceLock<Arc<Pool>> = OnceLock::new();
 
+/// The most threads an analysis works on (`use_threads`); 0: one for each logical core
+static THREADS: AtomicUsize = AtomicUsize::new(0);
+
+/// Works on at most `n` threads from the next analysis on (0: one for each logical core), leaving
+/// the other cores to whatever else is running (the game). The answers are the same on any number.
+pub fn use_threads(n: usize) {
+    THREADS.store(n, Ordering::Relaxed);
+    if let Some(p) = POOL.get() {
+        // (under the lock, so a worker about to rest sees the new number or gets this call)
+        let _st = p.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        p.resting.notify_all();
+    }
+}
+
+/// Whether thread `k` is one too many for `use_threads`
+fn past_limit(k: usize) -> bool {
+    let most = THREADS.load(Ordering::Relaxed);
+    most != 0 && k >= most
+}
+
+/// The threads an analysis works on
+pub(crate) fn threads() -> usize {
+    let cores = std::thread::available_parallelism().map_or(4, |n| n.get()).max(1);
+    match THREADS.load(Ordering::Relaxed) {
+        0 => cores,
+        n => n.min(cores),
+    }
+}
+
 fn pool() -> &'static Arc<Pool> {
     POOL.get_or_init(|| {
         let n_threads = std::thread::available_parallelism().map_or(4, |n| n.get()).max(1);
@@ -519,24 +551,30 @@ fn pool() -> &'static Arc<Pool> {
             n_threads,
             state: Mutex::new(PoolState { jobs: Vec::new(), idle: 0 }),
             cv: Condvar::new(),
+            resting: Condvar::new(),
         });
         // Spawn `n_threads - 1` persistent background workers (the caller thread itself is the Nth).
-        for _ in 1..n_threads {
+        for k in 1..n_threads {
             let worker_pool = Arc::clone(&p);
             std::thread::Builder::new()
                 .name("bav-pool".into())
-                .spawn(move || worker_loop(worker_pool))
+                .spawn(move || worker_loop(worker_pool, k))
                 .expect("spawn pool worker");
         }
         p
     })
 }
 
-fn worker_loop(p: Arc<Pool>) {
+/// Worker `k` (the caller's thread is 0) takes jobs unless it is past `use_threads`
+fn worker_loop(p: Arc<Pool>, k: usize) {
     loop {
         let job = {
             let mut st = p.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             loop {
+                if past_limit(k) {
+                    st = p.resting.wait(st).unwrap_or_else(std::sync::PoisonError::into_inner);
+                    continue;
+                }
                 // FIFO scan: prefer oldest job that still has unclaimed tasks so outer fan-outs
                 // stay independent, and idle workers automatically help inner straggler jobs once
                 // all outer items have been claimed.
@@ -578,7 +616,7 @@ fn pool_for_each<F: Fn(usize) + Sync>(len: usize, f: &F) {
     }
 
     let p = pool();
-    if p.n_threads <= 1 {
+    if p.n_threads <= 1 || past_limit(1) {
         for i in 0..len {
             let _oracle = crate::sim::with_oracle_guard(0);
             f(i);
@@ -835,6 +873,19 @@ mod tests {
         decision();
         let _i = enter(Some(q.clone()));
         assert_eq!(own_work(), 1);
+    }
+
+    #[test]
+    fn fewer_threads_do_the_same_work_and_more_can_be_asked_for_again() {
+        let items: Vec<u64> = (0..400).collect();
+        let slow = |x: &u64| (0..2_000u64).fold(*x, |a, b| a.wrapping_mul(31).wrapping_add(b));
+        let all: Vec<u64> = items.iter().map(slow).collect();
+        for n in [2, 1, 3, 0] {
+            use_threads(n);
+            for _ in 0..20 {
+                assert_eq!(par_map(&items, slow), all, "{n} threads");
+            }
+        }
     }
 
     #[test]

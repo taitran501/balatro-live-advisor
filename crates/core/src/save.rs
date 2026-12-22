@@ -285,6 +285,10 @@ pub struct BlindSlot {
     pub reward: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub skip_tag: Option<String>,
+    /// The hand an Orbital Tag on this blind levels (`GAME.orbital_choices[ante][slot]`, set once
+    /// the tag is shown).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orbital_hand: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -568,6 +572,7 @@ pub fn from_value(g: &Value, data: &GameData, path: &Path, age_secs: Option<u64>
                     info.map_or(0, |b| b.dollars)
                 },
                 skip_tag: rr.at("blind_tags").get(slot).str().map(str::to_string),
+                orbital_hand: game.get("orbital_choices").table().and_then(|t| t.get_int(ante).get(slot).str()).map(str::to_string),
                 key,
             })
         })
@@ -881,7 +886,7 @@ mod tests {
     const SYNTHETIC: &str = r#"return {["STATE"]=5,["VERSION"]="1.0.1o-FULL",["BACK"]={["name"]="Red Deck",},
             ["tags"]={[1]={["key"]="tag_foil",},[2]={["key"]="tag_double",},},
             ["BLIND"]={["name"]="",["chips"]=0,},
-            ["GAME"]={["stake"]=8,["dollars"]=12,["win_ante"]=8,["round"]=3,["chips"]=0,
+            ["GAME"]={["orbital_choices"]={[2]={["Big"]="Flush",},},["stake"]=8,["dollars"]=12,["win_ante"]=8,["round"]=3,["chips"]=0,
               ["modifiers"]={["scaling"]=3,},["starting_params"]={["ante_scaling"]=1,},
               ["probabilities"]={["normal"]=1,},["used_vouchers"]={["v_grabber"]=true,},
               ["round_resets"]={["ante"]=2,["blind_choices"]={["Small"]="bl_small",["Big"]="bl_big",["Boss"]="bl_club",},
@@ -912,6 +917,7 @@ mod tests {
         assert!(k.played_this_ante);
         // Big blind on ante 2, purple+ scaling: 1000 * 1.5
         assert_eq!(s.blinds[1].target, 1500.0);
+        assert_eq!((s.blinds[0].orbital_hand.as_deref(), s.blinds[1].orbital_hand.as_deref()), (None, Some("Flush")));
         assert_eq!(s.blinds[2].name, "The Club");
         assert_eq!(s.hand_levels["Pair"].level, 2);
         assert_eq!(s.round_targets.idol, Some((Rank::ACE, Suit::Spades)));

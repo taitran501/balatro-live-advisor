@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Balatro Advisor</title>
+<script src="/vi.js"></script>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><rect x='2' y='1' width='12' height='14' rx='2' fill='%23e8c547'/></svg>">
 <style>
   :root {
@@ -94,8 +95,29 @@
   details summary { cursor: pointer; color: var(--muted); font-size: 12px; }
   details summary b { color: var(--text); }
   footer { color: var(--muted); font-size: 11px; }
+  .lang { background: none; border: 1px solid var(--line); border-radius: 5px; color: var(--muted); font: inherit; font-size: 11px; cursor: pointer; padding: 1px 7px; }
   .empty { color: var(--muted); padding: 24px; text-align: center; }
   [title] { cursor: help; }
+  /* The small view: the one thing to do now */
+  body.now header { display: none; } html:has(body.now) { scrollbar-width: none; }
+  body.now main { padding: 12px 14px 8px; display: block; }
+  .now .do { font-size: 21px; font-weight: 800; line-height: 1.25; }
+  .now .do .verb { color: var(--gold); }
+  .now .do .card { font-size: 21px; padding: 4px 9px; border-radius: 7px; display: inline-block; margin: 2px 1px; }
+  .now .pre { font-size: 14px; margin-bottom: 7px; }
+  .now .pre .card { display: inline-block; padding: 1px 6px; }
+  .now .free { margin-top: 7px; font-size: 14px; color: var(--muted); } .now .free div + div { margin-top: 3px; } .now .free b { color: var(--text); } .now .free .key { color: var(--gold); font-weight: 700; }
+  .now .also { color: var(--muted); font-size: 13px; margin-top: 7px; }
+  .now .also b { color: var(--text); }
+  .now .more { margin-top: 10px; padding-top: 8px; border-top: 1px solid rgba(255,255,255,.12); font-size: 13px; color: var(--muted); }
+  .now .more div + div { margin-top: 4px; } .now .more b { color: var(--text); } .now .more .key { color: var(--gold); font-weight: 700; }
+  .now .more .card { display: inline-block; padding: 0 5px; }
+  .now .feel { font-weight: 700; } .feel.good { color: var(--good); } .feel.warn { color: var(--warn); } .feel.bad { color: var(--bad); }
+  .now button { margin-top: 9px; background: var(--gold); color: #0c1715; border: none; border-radius: 6px; font: inherit; font-weight: 700; padding: 4px 12px; cursor: pointer; }
+  .think { display: none; font-size: 17px; color: var(--muted); }
+  body.stale .think { display: block; } body.stale .advice { display: none; }
+  .foot { display: flex; align-items: center; gap: 7px; margin-top: 10px; font-size: 11px; color: var(--muted); }
+  .foot a { color: var(--muted); margin-left: auto; }
 </style>
 </head>
 <body>
@@ -107,6 +129,8 @@
   <span class="chip" id="h-screen"></span>
   <span class="caveat" id="h-caveat"></span>
   <span class="status"><span class="dot" id="dot"></span><span id="status">connecting…</span></span>
+  <button class="lang" id="lang" onclick="switchLanguage()"></button>
+  <button class="lang" onclick="setFull(false)">Small view</button>
 </header>
 <main id="main"><div class="empty">Waiting for the first analysis…</div></main>
 
@@ -298,12 +322,228 @@ function rerollBox(bl, hz) {
   return `<div class="skip" title="${esc(tip)}">Reroll Boss ($10): <b>${esc(verdict)}</b></div>`;
 }
 
+// The small view is the page unless the player asks for the details
+const FULL = (() => { try { return sessionStorage.getItem("full") === "1"; } catch (e) { return false; } })();
+function setFull(on) {
+  try { sessionStorage.setItem("full", on ? "1" : "0"); } catch (e) {}
+  location.reload();
+}
+document.body.classList.toggle("now", !FULL);
+// The app's window: small and above the game with the small view, an ordinary one with the details
+// (a browser tab ignores both)
+function fitWindow() {
+  if (FULL) return;
+  const h = outerHeight - innerHeight + Math.ceil($("#main").getBoundingClientRect().height) + 1;
+  if (h > outerHeight || h < outerHeight - 3) resizeTo(outerWidth, h);
+}
+
+// Consumables that go on cards of your hand (picked, or drawn at random from it): they need a
+// hand on the table, so between blinds there's nothing to do with them yet
+const ON_HAND = new Set(["magician", "empress", "heirophant", "lovers", "chariot", "justice", "strength", "hanged_man", "death", "devil", "tower", "star", "moon", "sun", "world",
+  "talisman", "aura", "deja_vu", "trance", "medium", "cryptid", "familiar", "grim", "incantation", "sigil", "ouija", "immolate"].map((k) => "c_" + k));
+// Those that change what a card is played as (its rank or suit, or a Stone Card): used on a card
+// of the move above, they'd break the hand it plays
+const RESHAPES = new Set(["death", "strength", "hanged_man", "star", "moon", "sun", "world", "tower"].map((k) => "c_" + k));
+// A card's effect on the run (By Ante 8) below this isn't worth using it for
+const WORTH = 0.995;
+
+// The consumables you hold, but the one the advice above already uses: which to use now (and on
+// what), which to keep and until when. One line for each thing to do.
+function heldLines(d, using, cards) {
+  const a = d.analysis, held = (d.run && d.run.held) || [], bp = a.best_play, tip = (bp && bp.tip) || "";
+  const kept = ((/Keep for a later hand: ([^.]*)/.exec(tip) || [])[1] || "").split(", ");
+  const opts = a.options || [], leave = opts.findIndex((o) => o.kind === "leave" || o.kind === "skip");
+  const jokersFull = a.jokers.length >= a.joker_slots, free = d.run ? d.run.slots - held.length : 0;
+  const known = !d.partial || d.resting || !!bp; // (the values are in: a first answer has none yet)
+  const say = (c) => {
+    const t = (a.tarots || []).find((x) => x.key === c.key), k = c.key.slice(2);
+    // the shop's own ranking, where it ranks this one
+    const at = opts.findIndex((o) => o.key === c.key && o.label.endsWith(" (you have it)")), good = at >= 0 && leave >= 0 ? at < leave : t && t.long_mult != null ? t.long_mult > 1.005 : null;
+    if (c.set === "Planet") return d.run.observatory ? ["keep it: Observatory makes it stronger held"] : ["use it now"];
+    if (ON_HAND.has(c.key)) {
+      const breaks = t && t.targets && bp && bp.action === "play" && RESHAPES.has(c.key) && t.targets.places.some((p) => bp.indices.includes(p));
+      if (breaks) return ["keep it for a better hand"];
+      if (t && t.targets && !kept.includes(c.name)) return ["use it now on", cards(t.targets.cards), t.targets.ordered];
+      if (bp) return ["keep it for a better hand"];
+      if (known && t && t.long_mult != null && t.long_mult < WORTH) return ["little use for this build: sell it if you need the slot"];
+      return ["use it in the next blind, once you see your hand"];
+    }
+    if (k === "fool") return d.run.last_used ? ["use it now, it becomes", `<b>${esc(d.run.last_used)}</b>`] : ["use it right after your next good tarot or planet: it copies that one"];
+    if (k === "hermit") return a.dollars >= 20 ? ["use it now"] : ["use it once you have $20"];
+    if (k === "emperor" || k === "high_priestess") return free >= 1 ? ["use it now"] : ["use the other cards first: it needs two free slots"];
+    if (k === "judgement" || k === "soul") return jokersFull ? ["sell a weak joker first, then use it"] : ["use it now"];
+    if (k === "wraith") return jokersFull ? ["sell a weak joker first, then use it"] : ["use it when you're nearly out of money"];
+    if (k === "black_hole") return ["use it now"];
+    if (k === "wheel_of_fortune") return a.jokers.length ? ["use it now"] : ["use it once you have a joker"];
+    if (good === null) return known ? ["keep it for now"] : ["working out if it's worth using"];
+    return good ? ["use it now"] : k === "temperance" ? ["keep it until your jokers sell for more"] : ["keep it for now"];
+  };
+  const lines = new Map();
+  const count = new Map();
+  for (const c of held) count.set(c.key, { ...c, n: (count.get(c.key) || { n: 0 }).n + 1 });
+  for (const c of count.values()) {
+    if (c.name === using && --c.n < 1) continue;
+    const [text, what = "", ordered] = say(c), id = text + what;
+    const l = lines.get(id) || { text, what, ordered, names: [] };
+    l.names.push(`<b>${esc(c.name)}</b>${c.n > 1 ? " ×" + c.n : ""}`);
+    lines.set(id, l);
+  }
+  // (what to do now first)
+  return [...lines.values()].sort((x, y) => y.text.startsWith("use it now") - x.text.startsWith("use it now"))
+    .map((l) => `<div>${l.names.join(", ")}: <span>${l.text}</span> ${l.what}${l.ordered ? " <span>(the left one becomes the right one)</span>" : ""}</div>`).join("");
+}
+
+// How each play style is played, in one line
+const HOW = {
+  "Flushes": "keep one suit, discard the rest",
+  "Pairs & sets": "keep cards of the same rank, discard the single ones",
+  "Straights": "keep cards in a row, discard the rest",
+  "Held cards": "play few cards, keep the strong ones in your hand",
+  "Face cards": "play J, Q and K",
+  "Small hands": "play few cards at a time",
+  "Card ranks": "play the ranks your jokers reward",
+};
+// The build your run is on, and the jokers to look for. The outlook comes with the finished
+// analysis alone, and often only at the next screen: until then the run's last one stands.
+function buildLines(d) {
+  const a = d.analysis, seed = d.run && d.run.seed;
+  let out = a.outlook;
+  try {
+    if (out) sessionStorage.setItem("outlook", JSON.stringify({ seed, out }));
+    else { const was = JSON.parse(sessionStorage.getItem("outlook") || "null"); if (was && was.seed === seed) out = was.out; }
+  } catch (e) {}
+  if (!out || !out.styles || !out.styles.length) return "";
+  const best = out.styles[0], now = out.styles.find((s) => s.current) || best;
+  // (another style only when it goes clearly further than yours)
+  const turn = now !== best && best.reach > now.reach * 1.25;
+  const mine = new Set(a.jokers.map((j) => j.name));
+  const find = (s) => (s.add || []).map((x) => x[0]).filter((n) => !mine.has(n)).slice(0, 2).map((n) => `<b>${esc(n)}</b>`).join(", ");
+  const how = HOW[now.name] ? `: <span>${HOW[now.name]}</span>` : "";
+  const line = `<div><span class="key">Build</span> <b>${esc(now.name)}</b>${how}</div>`;
+  if (a.best_play) return line;
+  const f = find(turn ? best : now);
+  return line + (!f ? "" : turn ? `<div><span>Switch to</span> <b>${esc(best.name)}</b> <span>if you find</span> ${f}</div>` : `<div><span>Look for</span> ${f}</div>`);
+}
+
+// What the shop gives for nothing, in the order to take it: a joker that doesn't clearly make you
+// stronger is still worth its sale (first, while there's a slot), then the rest as ranked.
+// One taken to sell is said until it's sold (`toSell`, this shop's alone).
+function freeSteps(d) {
+  const a = d.analysis, run = d.run || {}, opts = a.options || [], id = `${run.seed}/${run.round}`;
+  let toSell = [];
+  try { const was = JSON.parse(sessionStorage.getItem("toSell") || "null"); if (was && was.id === id) toSell = was.keys; } catch (e) {}
+  const steps = [], rest = [];
+  for (const o of opts) {
+    if (o.kind !== "sell" || !toSell.includes(o.sell_key) || (o.vs_keep && o.vs_keep.gap < -0.03)) continue;
+    steps.push(["Sell", o.label.slice(5), `+$${o.money_gain}`]);
+  }
+  for (const x of run.free || []) {
+    const at = opts.findIndex((o) => o.key === x.key && o.kind !== "sell" && !o.then), o = opts[at];
+    // (whether it's worth keeping comes with the full ranking)
+    if (x.kind === "joker" && x.sell != null && o && o.beats_keep === false && !d.first) {
+      steps.push(["Take", x.name, `then sell it back: +$${x.sell}`]);
+      if (!toSell.includes(x.key)) toSell.push(x.key);
+    } else if (x.kind !== "joker" || x.sell != null || (o && o.beats_keep)) {
+      rest.push([at < 0 ? opts.length : at, [x.kind === "pack" ? "Open" : "Take", x.name, ""]]);
+    }
+  }
+  try { sessionStorage.setItem("toSell", JSON.stringify({ id, keys: toSell })); } catch (e) {}
+  return steps.concat(rest.sort((x, y) => x[0] - y[0]).map((x) => x[1]));
+}
+
+// What to do now, and nothing else: which cards to play or discard, what to buy, play or skip
+function adviceNow(d) {
+  let using = null;
+  const a = d.analysis, bp = a.best_play;
+  const say = (verb, what = "") => `<div class="do"><span class="verb">${verb}</span> ${what}</div>`;
+  const pre = (html) => `<div class="pre">${html}</div>`, also = (html) => `<div class="also">${html}</div>`;
+  const cards = (cs) => cs.map((c) => { const down = c.startsWith("face-down card, "); return `<span class="card" title="${esc(c)}"${down ? "" : ` style="color:${suitColour(c)}"`}>${down ? "?" : esc(c)}</span>`; }).join("");
+  const order = (names) => pre(`Set your jokers: <b>${names.map(esc).join(" → ")}</b>`);
+  const boss = a.blinds.find((b) => b.slot === "Boss" && b.p_win != null && b.state !== "Current");
+  const more = () => { const l = heldLines(d, using, cards) + buildLines(d); return l ? `<div class="more">${l}</div>` : ""; };
+  const bossLine = boss && boss.effect ? also(`Boss: <b>${esc(boss.name)}</b> · <span>${esc(boss.effect)}</span>`) : "";
+  const between = a.order && !a.order.is_current && a.order.gain >= 0.03 ? order(a.order.order) : "";
+  if (bp) {
+    let out = "";
+    if (bp.sell_first) out += pre(`Sell <b>${esc(bp.sell_first)}</b> first`);
+    if (bp.use_first) {
+      using = bp.use_first;
+      const t = bp.use_targets, on = t && t.cards && t.cards.length ? t.cards : null;
+      out += pre(`Use <b>${esc(bp.use_first)}</b>${!on ? "" : t.ordered && on.length === 2 ? `: ${cards([on[0]])} becomes ${cards([on[1]])}` : ` on ${cards(on)}`}`);
+    }
+    if (bp.jokers && bp.jokers.length) out += order(bp.jokers);
+    if (bp.arrange && bp.arrange.length) out += pre("Put them left to right in this order");
+    const discard = bp.action === "discard";
+    const p = bp.p_win, feel = p == null ? null : p >= 0.85 ? ["good", "Looking good"] : p >= 0.5 ? ["warn", "It's tight"] : ["bad", "In danger"];
+    out += say(discard ? "Discard" : "Play", cards(bp.arrange && bp.arrange.length ? bp.arrange.slice(0, bp.cards.length) : bp.cards));
+    const parts = [!discard && bp.hand ? `<span>${esc(bp.hand)}</span>` : "", feel ? `<span class="feel ${feel[0]}">${feel[1]}</span>` : ""].filter(Boolean);
+    return out + (parts.length ? also(parts.join(" · ")) : "") + more();
+  }
+  if (a.screen === "BlindSelect") {
+    const bl = a.blinds.find((b) => b.p_win != null);
+    if (!bl) return say("Play") + more();
+    const name = esc(bl.slot === "Boss" ? bl.name : bl.slot), tag = bl.skip_tag ? esc(bl.skip_tag.name) : "", v = bl.skip && bl.skip.verdict;
+    const reroll = bl.reroll && bl.reroll.verdict === "reroll";
+    return between + (reroll ? say("Reroll the boss") : v === "skip" ? say("Skip", name) + also(`Take <b>${tag}</b>`) : say("Play", name) +
+      (v === "close" ? also(`Skipping for <b>${tag}</b> is as good`) : v === "play" ? also(`Better than skipping for <b>${tag}</b>`) :
+        v === "not modelled" ? also(`Skipping gives <b>${tag}</b>: <span>can't tell its worth</span>`) : !v && tag && d.first && (a.pending || []).includes("skip or play") ? also("Still checking whether to skip it…") : "")) + bossLine + more();
+  }
+  const inPack = a.screen.endsWith("Pack");
+  if (a.screen !== "Shop" && !inPack) return say("Carry on") + also("Advice comes with the next screen");
+  const isPick = (o) => o.label.startsWith("pick ") || o.kind === "skip";
+  // (a card you hold that goes on your hand waits for one: `heldLines` says so)
+  const waits = (o) => o.label.endsWith(" (you have it)") && ON_HAND.has(o.key);
+  const opts = (a.options || []).filter((o) => !o.unaffordable && isPick(o) === inPack && !waits(o));
+  if (inPack && !opts.some((o) => o.label.startsWith("pick "))) return say("Pick a card") + also("The game hasn't saved what's in this pack, so there's no advice here") + more();
+  const top = opts[0];
+  // (a first ranking with leaving on top: what's still being worked out may beat it)
+  if (!top) return `<div class="do muted">Working it out…</div>` + more();
+  const free = inPack || d.plan ? [] : freeSteps(d);
+  const list = `<div class="free">${free.map(([v, n, then]) => `<div><span class="key">${v}</span> <b>${esc(n)}</b>${then ? ` <span>${then}</span>` : ""}</div>`).join("")}</div>`;
+  // (all of them in order, unless something to pay for is better: then below it)
+  if (free.length && (top.kind === "leave" || top.kind === "sell" || (top.kind !== "reroll" && !top.cost))) {
+    return between + say("Take everything free") + list + (d.first ? also("Still checking the packs and a reroll…") : "") + bossLine + more();
+  }
+  if (d.first && top.kind === "leave") return between +`<div class="do muted">Nothing to buy yet</div>` + also("Still checking the packs and a reroll…") + bossLine + more();
+  const what = (o) => {
+    const l = o.label;
+    if (o.kind === "leave") return ["Next round", ""];
+    if (o.kind === "skip") return ["Skip the pack", ""];
+    if (o.kind === "reroll") return ["Reroll the shop", ""];
+    if (l.startsWith("pick ")) return ["Pick", l.slice(5)];
+    if (l.startsWith("sell ")) return ["Sell", l.slice(5)];
+    if (l.endsWith(" (you have it)")) return ["Use", l.slice(0, -14)];
+    return ["Buy", l.replace(/ · hold it$/, "")];
+  };
+  const [verb, name] = what(top);
+  if (verb === "Use") using = name;
+  const sold = o => o.kind === "sell" ? null : o.sell_index != null && a.jokers[o.sell_index] ? a.jokers[o.sell_index].name : (/sell ([^·;,]+?) for it/.exec(o.note || "") || [])[1];
+  const second = opts.slice(1).find((o) => o.label !== top.label && o.kind !== "sell" && !o.label.includes(" + "));
+  // (only while it beats leaving: what's below that isn't worth doing)
+  const or = second && top.kind !== "leave" && opts.indexOf(second) < opts.findIndex((o) => o.kind === "leave" || o.kind === "skip") ? what(second) : null;
+  return between + (sold(top) ? pre(`Sell <b>${esc(sold(top))}</b> first`) : "") + say(verb, `<span>${esc(name)}</span>`) +
+    (or ? also(`or: <span>${or[0]}</span> <b>${esc(or[1])}</b>`) : "") +
+    (free.length ? also("Free, take these too:") + list : "") +
+    (!a.live && !d.first && plannable(top) ? `<button data-bought="${esc(top.label)}">Done, what next?</button>` : "") +
+    (d.plan ? also(`<a href="#" data-plan-clear style="color:inherit">undo</a>`) : "") + (d.first ? also("Still checking the packs and a reroll…") : "") + (inPack ? "" : bossLine) + more();
+}
+
+function renderNow(d) {
+  currentPlan = (d.plan && d.plan.items) || [];
+  const advice = d.status === "ok" ? adviceNow(d)
+    : d.status === "no_run" ? `<div class="do muted">No run yet</div><div class="also">Start or continue a run and this updates by itself.</div>`
+    : d.status === "error" ? `<div class="do muted">No advice for this moment</div><div class="also">It tries again on the next save.</div>`
+    : `<div class="do muted">Starting…</div>`;
+  $("#main").innerHTML = `<div class="now"><div class="advice">${advice}</div><div class="think">Thinking…</div><div class="foot"><span class="dot" id="dot-now"></span><a href="#" onclick="setFull(true);return false">Details</a></div></div>`;
+}
+
 let last = null;
 // "Let it finish": the pass running goes on past its time limit (`/api/more`)
 const MORE = `<a href="#" data-more style="color:var(--gold)" title="Work it out with no time limit (a newer state from the game still stops it)">let it finish</a>`;
 
 function render(d) {
   last = d;
+  if (!FULL) return renderNow(d);
   if (d.status === "no_run") {
     $("#main").innerHTML = `<section><div class="empty">No run in progress (${esc(d.message)}).<br>Start or continue a run and this updates by itself.</div></section>` + goldSection(d.gold);
     return;
@@ -566,6 +806,7 @@ let currentPlan = [];
 const plannable = (o) => ["voucher", "joker", "tarot", "planet"].includes(o.kind) && !o.label.startsWith("pick ") && !o.label.endsWith("(you have it)") && !o.unaffordable;
 function setPlan(list) {
   currentPlan = list;
+  document.body.classList.add("stale");
   $("#dot").className = "dot busy";
   $("#status").textContent = "analysing…";
   fetch("/api/plan", { method: "POST", body: JSON.stringify(list) }).catch(() => {});
@@ -576,6 +817,7 @@ document.addEventListener("change", (e) => {
 });
 document.addEventListener("click", (e) => {
   const t = e.target;
+  if (t.dataset && t.dataset.bought != null) setPlan([...currentPlan, t.dataset.bought]);
   if (t.dataset && t.dataset.unplan != null) { e.preventDefault(); setPlan(currentPlan.filter((x) => x !== t.dataset.unplan)); }
   if (t.dataset && t.dataset.planClear != null) { e.preventDefault(); setPlan([]); }
   if (t.dataset && t.dataset.more != null) { e.preventDefault(); fetch("/api/more", { method: "POST" }); }
@@ -602,10 +844,10 @@ document.addEventListener("input", (e) => {
   if (last) render(last);
 });
 
-let version = -1, lastStatus = "";
+let version = -1, lastStatus = "", got = null;
 async function poll() {
   try {
-    const r = await fetch("/api/analysis", { cache: "no-store" });
+    const r = await fetch(got && version >= 0 ? `/api/analysis?have=${boot}-${version}` : "/api/analysis", { cache: "no-store" });
     const j = await r.json();
     // A restarted advisor (a new build) gets the page reloaded with its own code
     if (j.boot != null) {
@@ -627,14 +869,21 @@ async function poll() {
     // (rewritten only when it changes, so the link isn't replaced under the pointer)
     if (status !== lastStatus) { lastStatus = status; $("#status").innerHTML = status; }
     const hc = j.high_contrast !== false;
-    if (j.version !== version || hc !== highContrast) { version = j.version; highContrast = hc; render(j.data); }
+    if (j.version !== version || hc !== highContrast) { version = j.version; highContrast = hc; render(got = j.data || got); }
+    // (advice for a state the game has left isn't shown in the small view)
+    document.body.classList.toggle("stale", j.fresh === false);
+    if (!FULL) $("#dot-now").className = "dot" + (j.busy ? " busy" : "");
   } catch (e) {
+    if (!FULL) { document.body.classList.remove("stale"); $("#main").innerHTML = `<div class="now"><div class="do muted">Advisor closed</div><div class="also">Open the app again.</div></div>`; version = -1; }
     $("#dot").className = "dot busy";
     $("#status").textContent = "advisor not running";
   }
-  setTimeout(poll, 800);
+  fitWindow();
+  setTimeout(poll, FULL ? 800 : 250);
 }
-poll();
+addEventListener("pagehide", () => navigator.sendBeacon("/api/bye"));
+fetch("/api/window", { method: "POST", body: FULL ? "full" : "small" }).catch(() => {});
+namesReady.then(poll);
 </script>
 </body>
 </html>

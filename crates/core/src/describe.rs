@@ -4,19 +4,26 @@
 //! `generate_UIBox_ability_table`: `loc_vars = {...}` per joker) stay in the player's
 //! install; nothing from them is committed here. A small evaluator fills the `#1#`
 //! placeholders from the joker's own ability table, so counters show their current value.
+//!
+//! The text is in the language the game is set to (`settings.jkr`, else `en-us.lua`, which a
+//! translation mod may have replaced). `names` maps the English names the advice is written
+//! with to the ones that player reads on screen.
 
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use crate::lua;
+use crate::data::GameData;
+use crate::{jkr, lua, paths};
 
 pub struct Texts {
     /// joker key → (name, text lines with style codes still in)
     text: HashMap<String, (String, Vec<String>)>,
-    /// joker *name* → loc_vars expressions
+    /// joker *name* (the English one of `card.lua`, whatever the text's language) → loc_vars expressions
     vars: HashMap<String, Vec<String>>,
+    /// The whole localisation file, for the names of everything else
+    loc: lua::Value,
 }
 
 /// Game state the descriptions can refer to.
@@ -41,7 +48,17 @@ pub struct DescCtx {
 /// Loaded once from the local install; `None` if the game isn't found.
 pub fn texts() -> Option<&'static Texts> {
     static T: OnceLock<Option<Texts>> = OnceLock::new();
-    T.get_or_init(|| game_exe().and_then(|p| load(&p).ok())).as_ref()
+    T.get_or_init(|| game_exe().and_then(|p| load(&p, &language()).ok())).as_ref()
+}
+
+/// The language the game is set to (`settings.jkr`), `en-us` when it can't be read.
+fn language() -> String {
+    paths::resolve_save_dir(None)
+        .ok()
+        .and_then(|d| jkr::read(&d.join("settings.jkr")).ok())
+        .and_then(|v| v.get("language").str().map(str::to_string))
+        .filter(|l| !l.is_empty() && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+        .unwrap_or_else(|| "en-us".into())
 }
 
 /// Where Balatro.exe is: `game_exe` in the config, then the usual Steam libraries.
@@ -80,10 +97,13 @@ fn read_member(zip: &mut zip::ZipArchive<std::fs::File>, name: &str) -> Result<S
     Ok(s)
 }
 
-pub fn load(exe: &Path) -> Result<Texts, String> {
+pub fn load(exe: &Path, language: &str) -> Result<Texts, String> {
     let file = std::fs::File::open(exe).map_err(|e| e.to_string())?;
     let mut zip = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
-    let loc = read_member(&mut zip, "localization/en-us.lua")?;
+    let loc = match read_member(&mut zip, &format!("localization/{language}.lua")) {
+        Ok(l) => l,
+        Err(_) => read_member(&mut zip, "localization/en-us.lua")?,
+    };
     let card = read_member(&mut zip, "card.lua")?;
 
     let v = lua::parse(&loc).map_err(|e| e.to_string())?;
@@ -96,7 +116,7 @@ pub fn load(exe: &Path) -> Result<Texts, String> {
             }
         }
     }
-    Ok(Texts { text, vars: parse_loc_vars(&card) })
+    Ok(Texts { text, vars: parse_loc_vars(&card), loc: v })
 }
 
 /// `self.ability.name == 'X' [or ... == 'Y'] then loc_vars = {a, b}` → X/Y → [a, b]
@@ -182,9 +202,10 @@ fn split_top(s: &str) -> Vec<String> {
 impl Texts {
     /// The joker's text with `#n#` filled in and style codes removed, one line per text line.
     pub fn describe(&self, key: &str, ability: &serde_json::Value, ctx: &DescCtx) -> Option<String> {
-        let (name, lines) = self.text.get(key)?;
-        let vars = self.vars.get(name.as_str()).cloned().unwrap_or_default();
-        let values: Vec<String> = vars.iter().map(|e| Eval::new(e, ability, ctx).run().map_or("?".into(), |v| v.show())).collect();
+        let (_, lines) = self.text.get(key)?;
+        // (by the English name: `card.lua` compares `ability.name`, which is never translated)
+        let vars = self.vars.get(GameData::bundled().name(key)).cloned().unwrap_or_default();
+        let values: Vec<String> = vars.iter().map(|e| Eval::new(e, ability, ctx, &self.loc).run().map_or("?".into(), |v| v.show())).collect();
         let filled: Vec<String> = lines
             .iter()
             .map(|l| {
@@ -196,6 +217,63 @@ impl Texts {
             })
             .collect();
         Some(filled.join(" "))
+    }
+
+    /// `[English name, the game's name]` for everything the advice names (names the
+    /// translation leaves in English too, so a longer one isn't mistaken for a shorter one inside
+    /// it: "The Wheel" in "The Wheel of Fortune"): jokers, consumables, vouchers, packs, decks,
+    /// editions, blinds, tags, seals, poker hands, suits and ranks. Enhancements aren't: their English names are everyday words ("Bonus").
+    pub fn names(&self) -> Vec<(String, String)> {
+        let data = GameData::bundled();
+        let mut out: Vec<(String, String)> = Vec::new();
+        let mut add = |en: &str, local: &lua::Value| {
+            if let Some(l) = local.str().map(|l| strip_codes(l).trim().to_string())
+                && !en.is_empty()
+                && !l.is_empty()
+                && !out.iter().any(|(e, _)| e == en)
+            {
+                out.push((en.to_string(), l));
+            }
+        };
+        let name = |set: &str, key: &str| self.loc.get("descriptions").get(set).get(key).get("name");
+        for c in &data.centers {
+            match c.set.as_str() {
+                "Enhanced" | "Default" | "" => {}
+                // (the packs' text is per kind and size, not per picture: `p_arcana_mega_1`)
+                "Booster" => add(&c.name, name("Other", c.key.trim_end_matches(|ch: char| ch.is_ascii_digit()).trim_end_matches('_'))),
+                set => add(&c.name, name(set, &c.key)),
+            }
+        }
+        for b in &data.blinds {
+            add(&b.name, name("Blind", &b.key));
+        }
+        for t in &data.tags {
+            add(&t.name, name("Tag", &t.key));
+        }
+        for (en, key) in [("Red Seal", "red_seal"), ("Blue Seal", "blue_seal"), ("Gold Seal", "gold_seal"), ("Purple Seal", "purple_seal")] {
+            add(en, name("Other", key));
+        }
+        for kind in ["poker_hands", "suits_plural", "ranks"] {
+            if let Some(t) = self.loc.get("misc").get(kind).table() {
+                for (k, v) in &t.entries {
+                    if let lua::Key::Str(en) = k {
+                        add(en, v);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// `[our English line, the game's own text]` for the boss effects the game words without a
+    /// number of its own to fill in.
+    pub fn boss_effects(&self) -> Vec<(String, String)> {
+        let blinds = self.loc.get("descriptions").get("Blind");
+        let local = |key: &str| {
+            let t = blinds.get(key).get("text").list().iter().filter_map(|l| l.str().map(strip_codes)).collect::<Vec<_>>().join(" ");
+            (!t.is_empty() && !t.contains('#') && !t.starts_with(' ')).then_some(t)
+        };
+        GameData::bundled().blinds.iter().filter_map(|b| Some((crate::advise::boss_effect(&b.key)?.to_string(), local(&b.key)?))).collect()
     }
 }
 
@@ -253,11 +331,12 @@ struct Eval<'a> {
     pos: usize,
     ability: &'a serde_json::Value,
     ctx: &'a DescCtx,
+    loc: &'a lua::Value,
 }
 
 impl<'a> Eval<'a> {
-    fn new(src: &str, ability: &'a serde_json::Value, ctx: &'a DescCtx) -> Eval<'a> {
-        Eval { toks: tokenize(src), pos: 0, ability, ctx }
+    fn new(src: &str, ability: &'a serde_json::Value, ctx: &'a DescCtx, loc: &'a lua::Value) -> Eval<'a> {
+        Eval { toks: tokenize(src), pos: 0, ability, ctx, loc }
     }
 
     fn run(mut self) -> Option<V> {
@@ -404,6 +483,9 @@ impl<'a> Eval<'a> {
             "localize" => {
                 let s = args.first()?.show();
                 let kind = args.get(1).map(V::show).unwrap_or_default();
+                if let Some(l) = self.loc.get("misc").get(&kind).get(&s).str() {
+                    return Some(V::Str(l.trim().to_string()));
+                }
                 Some(V::Str(if kind == "suits_singular" { s.trim_end_matches('s').to_string() } else { s }))
             }
             "tostring" => Some(V::Str(args.first()?.show())),
@@ -487,7 +569,7 @@ mod tests {
     fn evaluates_loc_var_expressions() {
         let ab = serde_json::json!({"extra": {"mult": 20, "size": 3}, "t_mult": 10, "type": "Flush"});
         let ctx = DescCtx { probability: 1.0, jokers: 4, ..Default::default() };
-        let e = |s: &str| Eval::new(s, &ab, &ctx).run().map(|v| v.show());
+        let e = |s: &str| Eval::new(s, &ab, &ctx, &lua::Value::Nil).run().map(|v| v.show());
         assert_eq!(e("self.ability.extra.mult").as_deref(), Some("20"));
         assert_eq!(e("localize(self.ability.type, 'poker_hands')").as_deref(), Some("Flush"));
         assert_eq!(e("''..(G.GAME and G.GAME.probabilities.normal or 1)").as_deref(), Some("1"));
@@ -506,6 +588,44 @@ mod tests {
         let Some(t) = texts() else { return }; // skipped without a local Balatro install
         let ab = serde_json::json!({"extra": {"mult": 20, "size": 3}});
         let d = t.describe("j_half", &ab, &DescCtx::default()).unwrap();
-        assert!(d.contains("+20 Mult") && d.contains("3 or fewer"), "{d}");
+        // (the numbers, in any language: every placeholder is filled in)
+        assert!(d.contains("+20") && d.contains('3') && !d.contains('#') && !d.contains('?'), "{d}");
+    }
+
+    #[test]
+    fn reads_the_language_of_a_translated_install() {
+        // A pack that keeps the English file's name but not its words, as translation mods do
+        let loc = lua::parse(
+            r#"return {
+                descriptions = {
+                    Joker = { j_half = { name = "Nua", text = { "{C:red}+#1#{} Nhan" } } },
+                    Other = { p_arcana_mega = { name = "Goi Mega", text = {} } },
+                    Blind = { bl_hook = { name = "Moc", text = { "Bo 2 la", "ngau nhien" } }, bl_ox = { name = "Trau", text = { "Danh #1#" } } },
+                    Tarot = { c_wheel_of_fortune = { name = "The Wheel of Fortune", text = {} } },
+                },
+                misc = { poker_hands = { Flush = "Thung " }, suits_plural = { Hearts = "Co" } },
+            }"#,
+        )
+        .unwrap();
+        let lines = vec!["{C:red}+#1#{} Nhan".to_string()];
+        let t = Texts {
+            text: HashMap::from([("j_half".to_string(), ("Nua".to_string(), lines))]),
+            vars: HashMap::from([("Half Joker".to_string(), vec!["self.ability.extra.mult".to_string()])]),
+            loc,
+        };
+        // Fails if the values are looked up by the translated name (every number a "#1#")
+        let ab = serde_json::json!({"extra": {"mult": 20}});
+        assert_eq!(t.describe("j_half", &ab, &DescCtx::default()).as_deref(), Some("+20 Nhan"));
+        let names = t.names();
+        let of = |en: &str| names.iter().find(|(e, _)| e == en).map(|(_, l)| l.as_str());
+        assert_eq!((of("Half Joker"), of("Mega Arcana Pack"), of("The Hook")), (Some("Nua"), Some("Goi Mega"), Some("Moc")));
+        assert_eq!((of("Flush"), of("Hearts"), of("Blueprint")), (Some("Thung"), Some("Co"), None));
+        assert_eq!(of("The Wheel of Fortune"), Some("The Wheel of Fortune")); // Left in English, still listed
+        let bosses = t.boss_effects();
+        assert_eq!(bosses.len(), 1, "{bosses:?}"); // The Ox's needs its hand filled in
+        assert_eq!(bosses[0].1, "Bo 2 la ngau nhien");
+        let ctx = DescCtx::default();
+        let e = Eval::new("localize(self.ability.type, 'poker_hands')", &serde_json::json!({"type": "Flush"}), &ctx, &t.loc).run().map(|v| v.show());
+        assert_eq!(e.as_deref(), Some("Thung"));
     }
 }

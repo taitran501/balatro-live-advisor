@@ -383,7 +383,7 @@ fn main() -> Result<()> {
             let dir = dir()?;
             let p = profile(&dir);
             let deadline = deadline.or(ui::DEFAULT_DEADLINE_S).filter(|d| *d > 0.0).map(std::time::Duration::from_secs_f64);
-            ui::run(dir, p, *port, !*no_open, deadline)?;
+            ui::run(dir, p, *port, !*no_open, deadline, false)?;
         }
         Cmd::Calibration => {
             use balatro_advisor::calibration::{self, Entry};
