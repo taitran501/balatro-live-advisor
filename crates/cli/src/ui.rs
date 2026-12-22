@@ -444,13 +444,14 @@ fn build_of(r: &save::RunState) -> String {
 }
 
 /// How much of the computer the next pass on `r` takes, the game running beside it: half its
-/// threads for what you're waiting for (a hand's first answer, a shop), a quarter for the pass
-/// that goes over a hand again while you play on. A shop is valued on fewer rounds
+/// threads for a hand's first answer, which you're waiting to play, a little over a third for a
+/// shop, a quarter for the pass that goes over a hand again while you play on. A shop is valued on fewer rounds
 /// (`advise::answer_sooner`), a hand never.
 fn pace(r: &save::RunState, quick: bool) {
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
     let blind = r.screen.in_blind();
-    progress::use_threads((threads / if blind && !quick { 4 } else { 2 }).max(2));
+    let share = if quick { threads / 2 } else if blind { threads / 4 } else { threads * 3 / 8 };
+    progress::use_threads(share.max(2));
     advise::answer_sooner(!blind);
 }
 
