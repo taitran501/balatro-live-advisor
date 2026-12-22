@@ -9,6 +9,9 @@ use clap::{Parser, Subcommand};
 
 mod ui;
 
+#[global_allocator]
+static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 #[derive(Parser)]
 #[command(name = "balatro-advisor", version, about = "Joker values, ordering and shop advice from your Balatro save")]
 struct Cli {
@@ -69,6 +72,15 @@ enum Cmd {
         /// In a blind, only what the play decision needs (much faster; for bots)
         #[arg(long)]
         quick: bool,
+        /// As the live page's small view does: only what decides what to do now
+        #[arg(long)]
+        brief: bool,
+        /// As the live page works a shop out: the long run on fewer rounds
+        #[arg(long)]
+        sooner: bool,
+        /// Skip the style outlook
+        #[arg(long)]
+        no_outlook: bool,
         /// Answer within about this many seconds with what the analysis has then (the races'
         /// leaders so far, a shop's first ranking, a blind select's answer so far), labelled in
         /// `time_limit`; steps that can't stop yet run on past it and say so
@@ -315,7 +327,7 @@ fn main() -> Result<()> {
                 println!("\nSaved {}. After playing it: balatro-advisor golden set {name} <score the game showed>", p.display());
             }
         }
-        Cmd::Analyze { sims, seed, file, quick, deadline, budget } => {
+        Cmd::Analyze { sims, seed, file, quick, brief, sooner, no_outlook, deadline, budget } => {
             let (run, g) = match file {
                 Some(f) => (save::load(f, data)?, None),
                 None => {
@@ -331,7 +343,8 @@ fn main() -> Result<()> {
                 (Some(d), _) => Progress::with_deadline(Some(std::time::Duration::from_secs_f64(d))),
                 (None, b) => Progress::with_budget(b),
             });
-            let opts = balatro_advisor::advise::Options { sims: *sims, seed: *seed, quick: *quick, progress, ..Default::default() };
+            let opts = balatro_advisor::advise::Options { sims: *sims, seed: *seed, quick: *quick, brief: *brief, outlook: !*no_outlook, progress, ..Default::default() };
+            balatro_advisor::advise::answer_sooner(*sooner);
             let a = balatro_advisor::advise::analyze(&run, data, g.as_ref(), &opts);
             println!("{}", serde_json::to_string_pretty(&a)?);
         }

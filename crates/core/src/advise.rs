@@ -40,6 +40,13 @@ pub struct Options {
     /// the style outlook and tarots you don't hold. The same at a blind select with nothing to
     /// choose (`only_to_play`). For bots, and the live page's small view.
     pub quick: bool,
+    /// Only what decides what to do now (the live page's small view): a joker the shops ahead may
+    /// show is tried in the weakest joker's place alone, on the full count too, not raced over
+    /// every one of yours; no growth shown for those; and only the tarots and spectrals something
+    /// on screen reads are valued (`tarots_read`). What's on offer is worked out in full.
+    pub brief: bool,
+    /// The style outlook is worked out (not in a quick pass)
+    pub outlook: bool,
     /// Best play also plays every move it considered for `compare::MAX` rounds of its own
     /// (`PlayAdvice::reference`): what the search's pick is measured against. Slow; for tests.
     pub reference: bool,
@@ -89,7 +96,7 @@ impl std::fmt::Debug for FirstSink {
 
 impl Default for Options {
     fn default() -> Self {
-        Options { sims: 300, screen_sims: 60, hand_samples: 300, seed: 42, rescue_top: 12, quick: false, reference: false, judge: vec![], judge_rounds: 400, judge_chain: 0, progress: None, first: None }
+        Options { sims: 300, screen_sims: 60, hand_samples: 300, seed: 42, rescue_top: 12, quick: false, brief: false, outlook: true, reference: false, judge: vec![], judge_rounds: 400, judge_chain: 0, progress: None, first: None }
     }
 }
 
@@ -2065,7 +2072,7 @@ fn analyze_as_given(run: &RunState, data: &GameData, gold: Option<&GoldReport>, 
     lap("blind views");
     // Every joker the shop could still offer, and how many of each rarity (none in a blind's
     // quick pass: it values no shop)
-    let quick_blind = opts.quick && (run.screen.in_blind() || only_to_play(run));
+    let quick_blind = opts.quick && nothing_to_buy(run);
     let pool = if quick_blind { vec![] } else { shop_pool(run, data) };
     let per_rarity: [usize; 4] = [0, 1, 2, 3].map(|r| pool.iter().filter(|k| data.center(k).and_then(|c| c.rarity) == Some(r as u8)).count());
     // A blind select hands over its answer so far, and holds it with a deadline (`FirstSink`; past the deadline the
@@ -2491,7 +2498,7 @@ fn analyze_as_given(run: &RunState, data: &GameData, gold: Option<&GoldReport>, 
             Yours { reach: (BoardChange::default().owned(&reach, 1.0), replaced_ratios(pool_entries, &reach)), chance: (BoardChange::default().owned(&chance, 1.0), replaced_ratios(pool_entries, &chance)), kept }
         };
         let shop_holds = shop_hold_plans(lr, run, data, pool_entries, hz_reach, &yours);
-        let (mut options, mut tarots) = shop_options(&ctx, lr, run, data, pool_entries, &base_odds, key_round, per_rarity, joker_share, &shop, &offers, &pairs, &shop_holds, first, &yours, row_sale);
+        let (mut options, mut tarots) = shop_options(&ctx, lr, run, data, pool_entries, &base_odds, key_round, per_rarity, joker_share, &shop, &offers, &pairs, &shop_holds, first, &yours, row_sale, past_counted);
         // A money card you hold that pays more held to a shop ahead (`hold_plan`; of two, the one
         // worth more held, the other held as well isn't: not modelled): used there in every
         // option's walks but the one using it now, whose long run is then against holding it.
@@ -3468,9 +3475,11 @@ fn analyze_as_given(run: &RunState, data: &GameData, gold: Option<&GoldReport>, 
     }
     lap("first ranking");
     // Growing / fading jokers: re-simulated at their size one ante from now
+    // (shown in the details alone)
     let growth_models: Vec<(usize, Joker, String, bool)> = pool_entries
         .iter()
         .enumerate()
+        .filter(|_| !opts.brief)
         .filter_map(|(i, c)| {
             let j = Joker::from_key(&c.key, data)?;
             // Money left after buying it is what could pay for its growth
@@ -3904,7 +3913,16 @@ fn analyze_as_given(run: &RunState, data: &GameData, gold: Option<&GoldReport>, 
                 }
                 "tag_rare" | "tag_uncommon" => {
                     let r = if tag == "tag_rare" { 3 } else { 2 };
-                    let (p, l) = rarity_avg(r);
+                    let (p, _) = rarity_avg(r);
+                    // (the tag takes the joker's price off: its long run without it, as an
+                    // edition tag's is)
+                    let kinds: Vec<&Candidate> = pool_entries.iter().filter(|c| c.rarity_n == r).collect();
+                    let longs = par_map(&kinds, |c| {
+                        let free = Candidate { cost: 0, ..(*c).clone() };
+                        let v = Joker::from_key(&c.key, data).and_then(|j| long_mult(lr, &free, &j, false, false, value::sell_value(c.cost, false)));
+                        v.map(|m| m.0).or(c.long_mult).unwrap_or(1.0).max(1.0)
+                    });
+                    let l = longs.iter().sum::<f64>() / longs.len().max(1) as f64;
                     if chance && shop_before_boss {
                         // (the best of the copies' jokers: the mean of one)
                         t.boss_p = if n > 1 {
@@ -4598,7 +4616,7 @@ fn analyze_as_given(run: &RunState, data: &GameData, gold: Option<&GoldReport>, 
     if let Some(sink) = blind_select_sink {
         (sink.0)(assemble(None, None, vec!["the outlook".to_string()], steps.borrow().clone()));
     }
-    let outlook = if quick_blind { None } else { archetype_outlook(&ctx, run, data, &pool_entries, &hand_mix) };
+    let outlook = if quick_blind || !opts.outlook { None } else { archetype_outlook(&ctx, run, data, &pool_entries, &hand_mix) };
 
     lap("outlook");
     // What the board a round leaves is worth in this ante's blinds still ahead (`value::Ahead`),
@@ -5142,7 +5160,7 @@ fn evaluate_candidate(lr: &value::LongRun, j: Joker, cost: i64, rental: bool, ba
         // pass tries every swap.
         let weakest = weakest_swappable(ctx);
         for (i, cur) in base.jokers.iter().enumerate() {
-            let only_weakest = perished.is_some() || (!full && sims < ctx.opts.sims);
+            let only_weakest = perished.is_some() || (!full && (sims < ctx.opts.sims || ctx.opts.brief));
             if !can_go(i) || (only_weakest && Some(i) != weakest) {
                 continue;
             }
@@ -6137,6 +6155,7 @@ fn shop_options(
     first: bool,
     yours: &Yours,
     row_sale: Option<&RowCreateSale>,
+    every_tarot: bool,
 ) -> (Vec<ShopOption>, Vec<TarotValue>) {
     use crate::engine::HandType;
     let now = base_odds.get(round).map_or(0.0, |o| o.0);
@@ -6355,7 +6374,7 @@ fn shop_options(
     }
     // Tarots: applied to the deck the way a player sensibly would, then the round re-simulated.
     // (none in a first ranking: every tarot's value comes with the full one)
-    let mut tarots = if first { vec![] } else { tarot_values(ctx, lr, run, data, spec, round, now, pool, per_rarity, &planet_p, yours, row_sale) };
+    let mut tarots = if first { vec![] } else { tarot_values(ctx, lr, run, data, spec, round, now, pool, per_rarity, &planet_p, yours, row_sale, every_tarot) };
     // The Fool makes a copy of the last tarot or planet used: worth what that one is worth.
     if let Some(last) = &run.last_tarot_planet {
         let copied = p_of(last)
@@ -6932,6 +6951,28 @@ pub fn only_to_play(run: &RunState) -> bool {
     run.screen == crate::save::Screen::BlindSelect && run.blinds.iter().any(|b| b.slot == "Boss" && b.state == "Select") && !reroll_usable(run, None, true)
 }
 
+/// Where the quick pass (`Options::quick`) values no shop: in a blind, before a boss with nothing
+/// to choose, and while the round won is paid out
+fn nothing_to_buy(run: &RunState) -> bool {
+    run.screen.in_blind() || only_to_play(run) || run.screen == crate::save::Screen::RoundEval
+}
+
+/// Which tarots and which spectrals (in that order) an answer reads beside those on offer and
+/// held (`Options::brief`): a pack on sale or a skip tag that draws them, The Emperor, and money
+/// near the planet-level cap (`cap`), past which it buys such packs (`value::Spending`)
+fn tarots_read(run: &RunState, cap: f64) -> (bool, bool) {
+    let sold = |kind: &str| run.shop.iter().flat_map(|s| &s.boosters).any(|b| b.key.starts_with(kind));
+    // (a Double Tag kept is valued on whatever tag comes next)
+    let tag = |k: &str| {
+        let is = |t: &str| t == k || t == "tag_double";
+        run.tags.iter().any(|t| is(t)) || run.blinds.iter().any(|b| b.skip_tag.as_deref().is_some_and(is))
+    };
+    let economy = run.blinds.iter().any(|b| b.skip_tag.as_deref() == Some("tag_economy"));
+    let rich = run.dollars + if economy { run.dollars.clamp(0.0, 40.0) } else { 0.0 } + 20.0 > cap;
+    let emperor = valued_singly(run, "c_emperor");
+    (rich || emperor || sold("p_arcana") || tag("tag_charm"), rich || sold("p_spectral") || tag("tag_ethereal"))
+}
+
 /// The voucher a shop option buys, if it's one
 fn buying(o: &ShopOption) -> Option<&str> {
     o.key.as_deref().filter(|_| o.kind == "voucher")
@@ -7328,15 +7369,21 @@ fn tarot_values(
     planet_p: &[f64],
     yours: &Yours,
     row_sale: Option<&RowCreateSale>,
+    every_tarot: bool,
 ) -> Vec<TarotValue> {
     use crate::engine::consumable::CardEffect;
     use crate::model::{Enhancement, Rank, Suit};
-    let quick = ctx.opts.quick && (run.screen.in_blind() || only_to_play(run));
-    let tarots: Vec<&crate::data::Center> =
+    let quick = ctx.opts.quick && nothing_to_buy(run);
+    let mut tarots: Vec<&crate::data::Center> =
         data.centers.iter().filter(|c| c.set == "Tarot" || c.set == "Spectral").filter(|c| !quick || run.consumables.iter().any(|h| h.key == c.key)).collect();
     let total_rate = run.shop_rates.joker + run.shop_rates.tarot + run.shop_rates.planet + run.shop_rates.spectral + run.shop_rates.playing_card;
     let per_card = if total_rate > 0.0 { run.shop_rates.tarot / total_rate / tarots.len().max(1) as f64 } else { 0.0 };
     let per_shop = 1.0 - (1.0 - per_card).powi(run.shop_rates.slots.max(1) as i32);
+    if ctx.opts.brief && !quick {
+        // (`every_tarot`: the long run counting what money past the cap buys reads them all)
+        let (arcana, spectral) = if every_tarot { (true, true) } else { tarots_read(run, value::Spending::starts_at(lr)) };
+        tarots.retain(|c| valued_singly(run, &c.key) || if c.set == "Spectral" { spectral } else { arcana });
+    }
 
     // The blind being played, when one is (`spec`: the round the odds are on, the ante's hardest)
     let live = ctx.specs.iter().find(|x| x.in_progress());
@@ -10332,7 +10379,7 @@ mod tests {
     }
 
     fn quick() -> Options {
-        Options { sims: 60, screen_sims: 20, hand_samples: 80, seed: 7, rescue_top: 2, quick: false, reference: false, judge: vec![], judge_rounds: 0, judge_chain: 0, progress: None, first: None }
+        Options { sims: 60, screen_sims: 20, hand_samples: 80, seed: 7, rescue_top: 2, quick: false, brief: false, outlook: true, reference: false, judge: vec![], judge_rounds: 0, judge_chain: 0, progress: None, first: None }
     }
 
     fn shop_action(owned: &[(&str, Option<Edition>, Option<i64>)], buy: &str) -> String {

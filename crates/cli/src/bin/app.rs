@@ -9,6 +9,9 @@ use balatro_advisor::paths;
 #[path = "../ui.rs"]
 mod ui;
 
+#[global_allocator]
+static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 const PORT: u16 = 7777;
 /// The time a hand's first answer may take: the player is waiting to play it (the full analysis
 /// goes on after it, and replaces it if it finds better)

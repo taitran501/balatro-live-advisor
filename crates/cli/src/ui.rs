@@ -101,6 +101,8 @@ pub fn run(save_dir: PathBuf, profile: u8, port: u16, open: bool, deadline: Opti
             // The run a full analysis has finished on: its build is known (the outlook, which the
             // small view shows on through the run's hands)
             let mut known_run: Option<String> = None;
+            // The build the outlook was last worked out for (`build_of`): the page keeps showing it
+            let mut known_build: Option<String> = None;
             let stamp = || {
                 let p = save::run_path(&save_dir, profile);
                 let m = std::fs::metadata(&p).and_then(|m| m.modified()).ok();
@@ -203,7 +205,9 @@ pub fn run(save_dir: PathBuf, profile: u8, port: u16, open: bool, deadline: Opti
                             // small view up it waits until you open them (`owed`). So it does before
                             // a boss there's nothing to choose about (`advise::only_to_play`)
                             let known = known_run.as_deref() == Some(r.seed.as_str());
-                            let quick = r.screen.in_blind() || known && !details && advise::only_to_play(&r);
+                            // Nor is there anything to choose while a round won is paid out
+                            let paid = r.screen == save::Screen::RoundEval;
+                            let quick = r.screen.in_blind() || !details && (paid || known && advise::only_to_play(&r));
                             if quick && plan.is_empty() && !answered {
                                 let stale = newer(m.as_ref().and_then(|x| x.1), last_fp.clone().unwrap_or_default());
                                 pace(&r, true);
@@ -213,7 +217,7 @@ pub fn run(save_dir: PathBuf, profile: u8, port: u16, open: bool, deadline: Opti
                                         // (cut short by its time limit, the full pass may still find a
                                         // better play; and a run's first one finds its build)
                                         let settled = a.time_limit.is_none() && a.best_play.as_ref().is_none_or(|b| b.time_limit.is_none());
-                                        let rest = !s.details && settled && known;
+                                        let rest = !s.details && (paid || settled && known);
                                         s.body = answer(&r, &a, g.as_ref(), serde_json::json!({ "partial": true, "resting": rest }));
                                         s.outdated = false;
                                         s.version += 1;
@@ -245,7 +249,7 @@ pub fn run(save_dir: PathBuf, profile: u8, port: u16, open: bool, deadline: Opti
                             // In a shop or an open pack, the first ranking is shown as soon as the
                             // analysis has it (`advise::FirstSink`: the options whose numbers are
                             // final once the joker pool is screened), the full analysis replacing it
-                            let first = (!r.screen.in_blind() && plan.is_empty()).then(|| {
+                            let first = (!r.screen.in_blind() && plan.is_empty() && !answered).then(|| {
                                 let (shared, g, r) = (shared.clone(), g.clone(), r.clone());
                                 advise::FirstSink(Arc::new(move |a| {
                                     let mut s = shared.lock().unwrap();
@@ -255,7 +259,14 @@ pub fn run(save_dir: PathBuf, profile: u8, port: u16, open: bool, deadline: Opti
                                 }))
                             });
                             pace(&r, false);
-                            let analysed = stoppable(&shared, &r, "full", stale, |p| advise::analyze(&r, data, g.as_ref(), &Options { progress: Some(p), first, ..Default::default() }));
+                            // With the small view up, only what it decides on (`Options::brief`);
+                            // opening the details works out the rest (`owed`)
+                            let brief = !details && plan.is_empty();
+                            let build = build_of(&r);
+                            let outlook = !brief || known_build.as_ref() != Some(&build);
+                            let analysed = stoppable(&shared, &r, if brief { "brief" } else { "full" }, stale, |p| {
+                                advise::analyze(&r, data, g.as_ref(), &Options { progress: Some(p), first, brief, outlook, ..Default::default() })
+                            });
                             match analysed {
                                 Ok(Some(a)) => {
                                     if let Some(k) = &keep {
@@ -265,6 +276,8 @@ pub fn run(save_dir: PathBuf, profile: u8, port: u16, open: bool, deadline: Opti
                                         t.observe(Some(&r), current_odds(&a));
                                     }
                                     known_run = Some(r.seed.clone());
+                                    known_build = Some(build);
+                                    owed = brief;
                                     // Ticked options bought for real, or no longer on offer, drop out
                                     let plan: Vec<String> = plan.into_iter().filter(|l| a.options.iter().any(|o| &o.label == l)).collect();
                                     {
@@ -422,6 +435,12 @@ pub fn run(save_dir: PathBuf, profile: u8, port: u16, open: bool, deadline: Opti
 /// The chance to win the blind being played, as the analysis has it (for the calibration log)
 fn current_odds(a: &advise::Analysis) -> Option<f64> {
     a.blinds.iter().find(|b| b.state == "Current").and_then(|b| b.p_win)
+}
+
+/// What the style outlook is worked out from, near enough: the run, its ante and your jokers
+fn build_of(r: &save::RunState) -> String {
+    let jokers: Vec<&str> = r.jokers.iter().map(|j| j.key.as_str()).collect();
+    format!("{}/{}/{}", r.seed, r.ante, jokers.join(","))
 }
 
 /// How much of the computer the next pass on `r` takes, the game running beside it: half its

@@ -34,7 +34,10 @@ jobs:
             target/release/.fingerprint
           key: app-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
           restore-keys: app-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-
+      # (AVX2 machines, 2013 on: the same results, sooner)
       - run: cargo build --release --locked
+        env:
+          RUSTFLAGS: "-C target-cpu=x86-64-v3"
       - uses: actions/upload-artifact@v4
         with:
           name: balatro-tro-ly

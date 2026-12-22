@@ -21,6 +21,8 @@ serde_json.workspace = true
 clap = { version = "4", features = ["derive"] }
 anyhow = "1"
 tiny_http = "0.12"
+# The simulations allocate from every thread at once, which Windows' own heap is slow at
+mimalloc = { version = "0.1", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
