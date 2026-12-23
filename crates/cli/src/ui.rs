@@ -69,6 +69,7 @@ pub fn run(save_dir: PathBuf, profile: u8, port: u16, open: bool, deadline: Opti
             std::process::exit(0);
         });
     }
+    let second = second_opinion(save_dir.clone(), profile);
     let shared = Arc::new(Mutex::new(Shared { body: r#"{"status":"starting"}"#.into(), deadline, ..Default::default() }));
 
     let beat_dir = save_dir.clone();
@@ -440,8 +441,9 @@ pub fn run(save_dir: PathBuf, profile: u8, port: u16, open: bool, deadline: Opti
                 });
                 // (the answer itself only when the page hasn't got it yet)
                 let data = if have == format!("{boot}-{}", s.version) { "null" } else { s.body.as_str() };
+                let other = second.lock().unwrap().clone().unwrap_or_else(|| "null".to_string());
                 let body = format!(
-                    r#"{{"boot":"{boot}","version":{},"busy":{},"fresh":{},"running":{running},"game_seen_secs":{seen},"high_contrast":{high_contrast},"data":{}}}"#,
+                    r#"{{"second":{other},"boot":"{boot}","version":{},"busy":{},"fresh":{},"running":{running},"game_seen_secs":{seen},"high_contrast":{high_contrast},"data":{}}}"#,
                     s.version, s.busy, !s.outdated, data
                 );
                 tiny_http::Response::from_string(body).with_header(header("Content-Type", "application/json"))
@@ -451,6 +453,60 @@ pub fn run(save_dir: PathBuf, profile: u8, port: u16, open: bool, deadline: Opti
         let _ = req.respond(resp);
     }
     Ok(())
+}
+
+/// Another adviser's move for the same state, for trying one beside this one. It's a program named
+/// in `second-opinion.json` (`{"command": [program, args...]}`, next to the calibration log): given a
+/// save's path per line, it answers each with a line of JSON, which the small view shows. Without the
+/// file there is none.
+fn second_opinion(save_dir: PathBuf, profile: u8) -> Arc<Mutex<Option<String>>> {
+    let answer = Arc::new(Mutex::new(None));
+    let Some(dir) = balatro_advisor::calibration::default_dir() else { return answer };
+    let Some(command) = std::fs::read(dir.join("second-opinion.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        .and_then(|v| serde_json::from_value::<Vec<String>>(v.get("command")?.clone()).ok())
+    else {
+        return answer;
+    };
+    let Some((program, args)) = command.split_first() else { return answer };
+    let mut run = std::process::Command::new(program);
+    run.args(args).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null());
+    // no console window of its own (CREATE_NO_WINDOW)
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut run, 0x0800_0000);
+    let Ok(mut child) = run.spawn() else { return answer };
+    let (Some(mut to), Some(from)) = (child.stdin.take(), child.stdout.take()) else { return answer };
+    let shown = answer.clone();
+    std::thread::spawn(move || {
+        let mut from = std::io::BufReader::new(from);
+        // (a copy, so the game can't rewrite it while it's read)
+        let copy = dir.join("second-opinion.jkr");
+        let mut last = None;
+        loop {
+            std::thread::sleep(SAVE_POLL);
+            let path = save::run_path(&save_dir, profile);
+            let now = (path.clone(), std::fs::metadata(&path).and_then(|m| m.modified()).ok());
+            if last.as_ref() == Some(&now) {
+                continue;
+            }
+            last = Some(now);
+            *shown.lock().unwrap() = None;
+            std::thread::sleep(Duration::from_millis(150));
+            if std::fs::copy(&path, &copy).is_err() {
+                continue;
+            }
+            let mut line = String::new();
+            let asked = std::io::Write::write_all(&mut to, format!("{}\n", copy.display()).as_bytes()).is_ok();
+            if !asked || std::io::BufRead::read_line(&mut from, &mut line).map_or(true, |n| n == 0) {
+                break;
+            }
+            // (only JSON reaches the page)
+            *shown.lock().unwrap() = serde_json::from_str::<serde_json::Value>(&line).ok().map(|v| v.to_string());
+        }
+        let _ = child.kill();
+    });
+    answer
 }
 
 /// The chance to win the blind being played, as the analysis has it (for the calibration log)

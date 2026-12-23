@@ -546,6 +546,17 @@ function renderNow(d) {
   $("#main").innerHTML = `<div class="now"><div class="advice">${advice}</div><div class="think">Thinking…</div><div class="foot"><span class="dot" id="dot-now"></span><a href="#" onclick="setFull(true);return false">Details</a></div></div>`;
 }
 
+// Another adviser's move (`second-opinion.json`), under this one's
+function showSecond(s) {
+  const now = $(".now .foot");
+  let line = $("#second");
+  if (!now || !s || !s.verb) { if (line) line.remove(); return; }
+  if (!line) { line = document.createElement("div"); line.id = "second"; line.className = "more"; now.before(line); }
+  const cards = (s.cards || []).map((c) => `<span class="card" style="color:${suitColour(c)}">${esc(c)}</span>`).join("");
+  const html = `<span class="key">Network</span> <b>${esc(s.verb)}</b> ${s.what ? `<b>${esc(s.what)}</b> ` : ""}${cards}`;
+  if (line.dataset.html !== html) { line.dataset.html = html; line.innerHTML = html; }
+}
+
 let last = null;
 // "Let it finish": the pass running goes on past its time limit (`/api/more`)
 const MORE = `<a href="#" data-more style="color:var(--gold)" title="Work it out with no time limit (a newer state from the game still stops it)">let it finish</a>`;
@@ -881,6 +892,7 @@ async function poll() {
     if (j.version !== version || hc !== highContrast) { version = j.version; highContrast = hc; render(got = j.data || got); }
     // (advice for a state the game has left isn't shown in the small view)
     document.body.classList.toggle("stale", j.fresh === false);
+    if (!FULL) showSecond(j.second);
     if (!FULL) $("#dot-now").className = "dot" + (j.busy ? " busy" : "");
   } catch (e) {
     if (!FULL) { document.body.classList.remove("stale"); $("#main").innerHTML = `<div class="now"><div class="do muted">Advisor closed</div><div class="also">Open the app again.</div></div>`; version = -1; }

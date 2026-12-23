@@ -23,6 +23,8 @@ function switchLanguage() {
 
 const EXACT = new Map(Object.entries({
   // the small view
+  "Network": "Mạng", "Play the blind": "Đánh blind", "Skip the blind": "Bỏ qua blind", "Cash out": "Nhận tiền",
+  "Buy and use": "Mua rồi dùng ngay", "Move": "Chuyển",
   "Small view": "Thu gọn", "Details": "Chi tiết", "Thinking…": "Đang tính…", "Working it out…": "Đang tính…", "Starting…": "Đang mở…",
   "Play": "Đánh", "Discard": "Bỏ", "Buy": "Mua", "Sell": "Bán", "Use": "Dùng", "Pick": "Chọn", "Skip": "Bỏ qua", "Take": "Nhận", "first": "trước",
   "Take everything free": "Lấy hết đồ $0", "Free, take these too:": "Miễn phí, lấy luôn:", "Open": "Mở",
