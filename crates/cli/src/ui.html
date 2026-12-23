@@ -105,7 +105,7 @@
   .now .do .verb { color: var(--gold); }
   .now .do .card { font-size: 21px; padding: 4px 9px; border-radius: 7px; display: inline-block; margin: 2px 1px; }
   .now .pre { font-size: 14px; margin-bottom: 7px; }
-  .now .pre .card { display: inline-block; padding: 1px 6px; }
+  .now .pre .card, .now .also .card { display: inline-block; padding: 1px 6px; }
   .now .free { margin-top: 7px; font-size: 14px; color: var(--muted); } .now .free div + div { margin-top: 3px; } .now .free b { color: var(--text); } .now .free .key { color: var(--gold); font-weight: 700; }
   .now .also { color: var(--muted); font-size: 13px; margin-top: 7px; }
   .now .also b { color: var(--text); }
@@ -458,6 +458,8 @@ function adviceNow(d) {
   const say = (verb, what = "") => `<div class="do"><span class="verb">${verb}</span> ${what}</div>`;
   const pre = (html) => `<div class="pre">${html}</div>`, also = (html) => `<div class="also">${html}</div>`;
   const cards = (cs) => cs.map((c) => { const down = c.startsWith("face-down card, "); return `<span class="card" title="${esc(c)}"${down ? "" : ` style="color:${suitColour(c)}"`}>${down ? "?" : esc(c)}</span>`; }).join("");
+  // The cards a tarot or spectral goes on
+  const onto = (t) => { const on = (t && t.cards) || []; return !on.length ? "" : t.ordered && on.length === 2 ? `: ${cards([on[0]])} becomes ${cards([on[1]])}` : ` on ${cards(on)}`; };
   const order = (names) => pre(`Set your jokers: <b>${names.map(esc).join(" → ")}</b>`);
   const boss = a.blinds.find((b) => b.slot === "Boss" && b.p_win != null && b.state !== "Current");
   const more = () => { const l = heldLines(d, using, cards) + buildLines(d); return l ? `<div class="more">${l}</div>` : ""; };
@@ -468,8 +470,7 @@ function adviceNow(d) {
     if (bp.sell_first) out += pre(`Sell <b>${esc(bp.sell_first)}</b> first`);
     if (bp.use_first) {
       using = bp.use_first;
-      const t = bp.use_targets, on = t && t.cards && t.cards.length ? t.cards : null;
-      out += pre(`Use <b>${esc(bp.use_first)}</b>${!on ? "" : t.ordered && on.length === 2 ? `: ${cards([on[0]])} becomes ${cards([on[1]])}` : ` on ${cards(on)}`}`);
+      out += pre(`Use <b>${esc(bp.use_first)}</b>${onto(bp.use_targets)}`);
     }
     if (bp.jokers && bp.jokers.length) out += order(bp.jokers);
     if (bp.arrange && bp.arrange.length) out += pre("Put them left to right in this order");
@@ -516,13 +517,20 @@ function adviceNow(d) {
     return ["Buy", l.replace(/ · hold it$/, "")];
   };
   const [verb, name] = what(top);
+  // (a pack's card is used as it's picked, on the hand dealt with the pack)
+  const picked = (o) => { const t = o.label.startsWith("pick ") && (a.tarots || []).find((x) => x.key === o.key); return t ? onto(t.targets) : ""; };
   if (verb === "Use") using = name;
-  const sold = o => o.kind === "sell" ? null : o.sell_index != null && a.jokers[o.sell_index] ? a.jokers[o.sell_index].name : (/sell ([^·;,]+?) for it/.exec(o.note || "") || [])[1];
+  const sold = (o) => {
+    if (o.kind === "sell") return null;
+    if (o.sell_index != null && a.jokers[o.sell_index]) return a.jokers[o.sell_index].name;
+    const m = /sell ([^·;,]+?) for it/.exec(o.note || "") || (o.label.startsWith("pick ") && /free joker slot: sell ([^·;,]+?) first/.exec(o.note || ""));
+    return m ? m[1] : null;
+  };
   const second = opts.slice(1).find((o) => o.label !== top.label && o.kind !== "sell" && !o.label.includes(" + "));
   // (only while it beats leaving: what's below that isn't worth doing)
   const or = second && top.kind !== "leave" && opts.indexOf(second) < opts.findIndex((o) => o.kind === "leave" || o.kind === "skip") ? what(second) : null;
-  return between + (sold(top) ? pre(`Sell <b>${esc(sold(top))}</b> first`) : "") + say(verb, `<span>${esc(name)}</span>`) +
-    (or ? also(`or: <span>${or[0]}</span> <b>${esc(or[1])}</b>`) : "") +
+  return between + (sold(top) ? pre(`Sell <b>${esc(sold(top))}</b> first`) : "") + say(verb, `<span>${esc(name)}</span>${picked(top)}`) +
+    (or ? also(`or: <span>${or[0]}</span> <b>${esc(or[1])}</b>${picked(second)}`) : "") +
     (free.length ? also("Free, take these too:") + list : "") +
     (!a.live && !d.first && plannable(top) ? `<button data-bought="${esc(top.label)}">Done, what next?</button>` : "") +
     (d.plan ? also(`<a href="#" data-plan-clear style="color:inherit">undo</a>`) : "") + (d.first ? also("Still checking the packs and a reroll…") : "") + (inPack ? "" : bossLine) + more();
