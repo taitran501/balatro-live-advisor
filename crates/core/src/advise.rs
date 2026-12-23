@@ -6694,7 +6694,48 @@ fn shop_options(
     }
     // (no skip among them: the open pack's is added with the other ways of keeping your money)
     rank_options(&mut out, base_reach, now_rounds(ctx), next_rounds(ctx));
+    make_room(&mut out, run);
     (out, tarots)
+}
+
+/// With no consumable slot free, a card on offer that can't be used straight from the shop can't
+/// be bought (button_callbacks.lua `G.FUNCS.check_for_buy_space`; card.lua
+/// `Card:can_use_consumeable`: it goes on cards in hand, or makes consumables that need the room),
+/// a Negative one aside. Its note says how to make room: use a planet you hold, or sell the held
+/// card ranked furthest below it; with neither, it's marked as not to be bought now.
+fn make_room(options: &mut [ShopOption], run: &RunState) {
+    use crate::engine::consumable::{card_outcomes, hand_outcomes};
+    if (run.consumables.len() as i64) < run.consumable_slots {
+        return;
+    }
+    let data = GameData::bundled();
+    let negative = Some(crate::model::Edition::Negative);
+    let needs_slot = |key: &str| {
+        ["c_emperor", "c_high_priestess", "c_fool"].contains(&key) || hand_outcomes(key).is_some() || data.center(key).is_some_and(|c| card_outcomes(key, &c.config).is_some())
+    };
+    // (selling or using a Negative one takes its slot with it)
+    let held: Vec<_> = run.consumables.iter().filter(|c| c.edition != negative).collect();
+    for i in 0..options.len() {
+        let o = &options[i];
+        let Some(key) = o.key.as_deref().filter(|_| o.kind == "tarot" && o.hold.is_none()) else { continue };
+        let on_offer = run.shop.iter().flat_map(|s| &s.other_cards).any(|c| c.key == key && c.name == o.label && c.edition != negative);
+        if !on_offer || !needs_slot(key) {
+            continue;
+        }
+        let room = if let Some(planet) = held.iter().find(|c| c.set == "Planet") {
+            Some(format!("no free slot: use {} first", planet.name))
+        } else {
+            options[i + 1..]
+                .iter()
+                .rev()
+                .find_map(|x| held.iter().find(|c| x.label == format!("{} (you have it)", c.name)))
+                .map(|c| format!("no free slot: sell {} for it", c.name))
+        };
+        let o = &mut options[i];
+        o.unaffordable |= room.is_none();
+        let room = room.unwrap_or_else(|| "no free consumable slot".into());
+        o.note = if o.note.is_empty() { room } else { format!("{room} · {}", o.note) };
+    }
 }
 
 /// Glass breaks 1 in 4 times it scores, and a card scores about every other round (1.5
