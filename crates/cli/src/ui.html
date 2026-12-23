@@ -551,9 +551,10 @@ function showOnly(s) {
   const cards = (cs) => (cs || []).map((c) => `<span class="card" style="color:${suitColour(c)}">${esc(c)}</span>`).join("");
   const t = s && s.then;
   const then = t ? `<div class="also"><span>then</span> <span>${esc(t.verb)}</span> <b>${esc(t.what)}</b> ${cards(t.cards)}</div>` : "";
+  const keep = s && s.keep ? `<div class="also"><span>Keep</span> <b>${esc(s.keep)}</b><br><span>Use it when you own just one good joker</span></div>` : "";
   const advice = !s ? `<div class="do muted">Thinking…</div>`
     : !s.verb ? `<div class="do muted">No advice for this moment</div>`
-    : `<div class="do"><span class="verb">${esc(s.verb)}</span> ${s.what ? `<span>${esc(s.what)}</span> ` : ""}${cards(s.cards)}</div>${then}`;
+    : `<div class="do"><span class="verb">${esc(s.verb)}</span> ${s.what ? `<span>${esc(s.what)}</span> ` : ""}${cards(s.cards)}</div>${then}${keep}`;
   const html = `<div class="now"><div class="advice">${advice}</div><div class="foot"><span class="dot" id="dot-now"></span></div></div>`;
   const main = $("#main");
   if (main.dataset.html !== html) { main.dataset.html = html; main.innerHTML = html; }

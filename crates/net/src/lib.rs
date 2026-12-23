@@ -27,8 +27,9 @@ impl Net {
         Ok(Net { net: model::Net::read(&bytes)? })
     }
 
-    /// The network's action in this state.
-    fn action(&self, g: &mut Game) -> Option<Action> {
+    /// The network's action in this state, never the sale of a consumable in `keep` (by
+    /// `sort_id`).
+    fn action(&self, g: &mut Game, keep: &[i64]) -> Option<Action> {
         g.update_derived();
         let mut buf = ObsBuf::new();
         let mut previews = Vec::new();
@@ -37,27 +38,38 @@ impl Net {
         let mut list: Vec<Op> = Vec::new();
         obs::ops(g, &lay, OPTIONS, &mut list);
         obs::order_gain(g, &mut list);
-        let ops: Vec<i32> = list.iter().flat_map(|o| o.ints()).collect();
-        let ops_f: Vec<f32> = list.iter().flat_map(|o| o.feats).collect();
-        let choice = self.net.choose(&model::Input {
-            tok_i: &buf.tok_i,
-            tok_f: &buf.tok_f,
-            glob_i: &buf.glob_i,
-            glob_f: &buf.glob_f,
-            ops: &ops,
-            ops_f: &ops_f,
-            n_tokens: lay.n_tokens,
-            n_hand: lay.hand,
-        })?;
-        obs::decode(g, list.get(choice.op)?, CardMask::from_bits(choice.cards), u8::try_from(choice.dest).ok())
+        loop {
+            let ops: Vec<i32> = list.iter().flat_map(|o| o.ints()).collect();
+            let ops_f: Vec<f32> = list.iter().flat_map(|o| o.feats).collect();
+            let choice = self.net.choose(&model::Input {
+                tok_i: &buf.tok_i,
+                tok_f: &buf.tok_f,
+                glob_i: &buf.glob_i,
+                glob_f: &buf.glob_f,
+                ops: &ops,
+                ops_f: &ops_f,
+                n_tokens: lay.n_tokens,
+                n_hand: lay.hand,
+            })?;
+            let action = obs::decode(g, list.get(choice.op)?, CardMask::from_bits(choice.cards), u8::try_from(choice.dest).ok())?;
+            let sold = action.to_string().strip_prefix("sell_consumable ").and_then(|i| i.parse::<usize>().ok());
+            if let Some(i) = sold.filter(|_| !keep.is_empty()) {
+                if dumped(g).ok()?["consumables"][i]["sort_id"].as_i64().is_some_and(|id| keep.contains(&id)) {
+                    // (ask again without it)
+                    list.remove(choice.op);
+                    continue;
+                }
+            }
+            return Some(action);
+        }
     }
 
     /// The next action that is a move to the player, and its code: sorting or reordering the
     /// hand isn't one, so it is taken and the network asked again.
-    fn next(&self, g: &mut Game) -> Result<(Action, String), String> {
+    fn next(&self, g: &mut Game, keep: &[i64]) -> Result<(Action, String), String> {
         let mut tries = 0;
         loop {
-            let action = self.action(g).ok_or("no move")?;
+            let action = self.action(g, keep).ok_or("no move")?;
             let code = action.to_string();
             tries += 1;
             if tries == 8 || !matches!(code.split(' ').next(), Some("sort" | "move_hand")) {
@@ -68,11 +80,11 @@ impl Net {
     }
 
     /// The purchase a sale is for, if the network goes on to one.
-    fn after_sale(&self, g: &mut Game, sale: Action, names: &Names) -> Option<J> {
+    fn after_sale(&self, g: &mut Game, sale: Action, keep: &[i64], names: &Names) -> Option<J> {
         let mut action = sale;
         for _ in 0..4 {
             g.step(action).ok()?;
-            let (next, code) = self.next(g).ok()?;
+            let (next, code) = self.next(g, keep).ok()?;
             match code.split(' ').next()? {
                 "sell_joker" | "sell_consumable" => action = next,
                 "buy" | "buy_use" | "redeem" | "open" => return Some(words(&code, &dumped(g).ok()?, names)),
@@ -83,7 +95,7 @@ impl Net {
     }
 
     /// The move for the save read: `{"verb", "what", "cards"}`, with `"then"` (the same three)
-    /// for what a sale is for, or `{"error"}`.
+    /// for what a sale is for and `"keep"` naming a card to hold on to, or `{"error"}`.
     pub fn advise(&self, save: &Value) -> J {
         self.try_advise(save).unwrap_or_else(|e| json!({ "error": e }))
     }
@@ -107,13 +119,22 @@ impl Net {
             })
             .collect();
 
-        let (action, code) = self.next(&mut g)?;
+        // Hex and Ankh can't be used before there's a joker, and are worth far more than they
+        // sell for: the network would sell them, so it isn't offered that.
+        let jokers = names.keys().any(|(area, _)| area == "jokers");
+        let held = names.iter().filter(|((area, _), name)| !jokers && area == "consumeables" && matches!(name.as_str(), "Hex" | "Ankh"));
+        let (keep, kept): (Vec<i64>, Vec<&String>) = held.map(|((_, id), name)| (*id, name)).unzip();
+
+        let (action, code) = self.next(&mut g, &keep)?;
         let mut out = words(&code, &dumped(&mut g)?, &names);
         // (a sale alone says little)
         if code.starts_with("sell") {
-            if let Some(then) = self.after_sale(&mut g, action, &names) {
+            if let Some(then) = self.after_sale(&mut g, action, &keep, &names) {
                 out["then"] = then;
             }
+        }
+        if let Some(name) = kept.first() {
+            out["keep"] = json!(name);
         }
         Ok(out)
     }
