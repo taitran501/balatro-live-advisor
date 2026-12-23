@@ -50,7 +50,7 @@ const EXACT = new Map(Object.entries({
   "Still checking whether to skip it…": "Đang xem có nên bỏ qua không…",
   "Next round": "Sang vòng kế tiếp", "Reroll the shop": "Đổi mới cửa hàng", "Skip the pack": "Bỏ qua gói", "Reroll the boss": "Đổi boss khác",
   "Set your jokers:": "Xếp joker:", "Put them left to right in this order": "Xếp các lá từ trái sang phải theo thứ tự này",
-  "Looking good": "Đang ổn", "It's tight": "Hơi căng", "In danger": "Nguy hiểm", "or:": "hoặc:", "then": "rồi", "Keep": "Giữ", "Use it when you own just one good joker": "Dùng khi bạn chỉ có đúng 1 joker ngon", "undo": "hoàn tác", "Done, what next?": "Đã mua, tiếp theo?",
+  "Looking good": "Đang ổn", "It's tight": "Hơi căng", "In danger": "Nguy hiểm", "or:": "hoặc:", "then": "rồi", "undo": "hoàn tác", "Done, what next?": "Đã mua, tiếp theo?",
   "It tries again on the next save.": "Sẽ thử lại ở lần lưu kế tiếp.",
   "Skipping for": "Bỏ qua lấy", "is as good": "cũng tốt ngang", "Better than skipping for": "Lợi hơn bỏ qua để lấy", "Skipping gives": "Bỏ qua được", "can't tell its worth": "app chưa tính được có lợi không",
   "Carry on": "Cứ chơi tiếp", "Advice comes with the next screen": "Màn kế tiếp sẽ có lời khuyên", "Pick a card": "Chọn trong gói",

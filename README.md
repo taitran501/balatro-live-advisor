@@ -133,9 +133,7 @@ python tools/export_weights.py antezero-v0.2.0.pt "$env:USERPROFILE\.local\share
 ```
 
 Delete `net.bin` to go back to the simulating advisor. The network was trained on its own simulator
-and never skips a blind; it has not been shown to play better than the simulating advisor. One
-rule is added by hand: Hex and Ankh are never sold while you own no joker, and the view says to
-keep them.
+and never skips a blind; it has not been shown to play better than the simulating advisor.
 
 ## Privacy
 
