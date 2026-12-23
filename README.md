@@ -118,6 +118,23 @@ and value with and without preparation.
 The app runs below the game's priority, on at most half of the CPU's threads (about a third in a
 shop), and idles when nothing changes.
 
+## Network mode (optional)
+
+Instead of simulating, the app can ask a trained network for one move:
+[AnteZero](https://github.com/namecallfilter/antezero)'s released model, run inside the app. A
+choice takes a few tens of milliseconds of one core, and the app uses about 40 MB of memory. The
+small view then shows only that move, and nothing is simulated.
+
+The weights are not in this repo. Export them once from the AnteZero v0.2.0 checkpoint (needs
+PyTorch), then start the app again:
+
+```powershell
+python tools/export_weights.py antezero-v0.2.0.pt "$env:USERPROFILE\.local\share\balatro-advisor\net.bin"
+```
+
+Delete `net.bin` to go back to the simulating advisor. The network was trained on its own simulator
+and never skips a blind; it has not been shown to play better than the simulating advisor.
+
 ## Privacy
 
 The app only reads the game's files. It keeps its history and logs on your PC
@@ -146,3 +163,6 @@ The docs come from the original project, and some parts describe its own setup.
 Original project by [Timo425](https://github.com/Timo425/balatro-advisor). Written largely with AI
 coding agents. Not affiliated with LocalThunk or Playstack; Balatro is © LocalThunk. The repo ships
 no game code or art. MIT licensed, see [LICENSE](LICENSE).
+
+The network mode uses the model and simulator of
+[AnteZero](https://github.com/namecallfilter/antezero) (MIT).
