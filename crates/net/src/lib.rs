@@ -108,7 +108,7 @@ impl Net {
             .collect();
 
         let (action, code) = self.next(&mut g)?;
-        let mut out = words(&code, &dumped(&g)?, &names);
+        let mut out = words(&code, &dumped(&mut g)?, &names);
         // (a sale alone says little)
         if code.starts_with("sell") {
             if let Some(then) = self.after_sale(&mut g, action, &names) {
@@ -120,7 +120,7 @@ impl Net {
 }
 
 /// The simulator's state, to find the cards an action names.
-fn dumped(g: &Game) -> Result<J, String> {
+fn dumped(g: &mut Game) -> Result<J, String> {
     serde_json::from_str(&g.to_dump().to_string()).map_err(|e| e.to_string())
 }
 
