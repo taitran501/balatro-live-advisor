@@ -546,6 +546,17 @@ function renderNow(d) {
   $("#main").innerHTML = `<div class="now"><div class="advice">${advice}</div><div class="think">Thinking…</div><div class="foot"><span class="dot" id="dot-now"></span><a href="#" onclick="setFull(true);return false">Details</a></div></div>`;
 }
 
+// The network's move when it's the only advice (`second-opinion.json`, "only")
+function showOnly(s) {
+  const cards = (cs) => (cs || []).map((c) => `<span class="card" style="color:${suitColour(c)}">${esc(c)}</span>`).join("");
+  const advice = !s ? `<div class="do muted">Thinking…</div>`
+    : !s.verb ? `<div class="do muted">No advice for this moment</div>`
+    : `<div class="do"><span class="verb">${esc(s.verb)}</span> ${s.what ? `<span>${esc(s.what)}</span> ` : ""}${cards(s.cards)}</div>`;
+  const html = `<div class="now"><div class="advice">${advice}</div><div class="foot"><span class="dot" id="dot-now"></span></div></div>`;
+  const main = $("#main");
+  if (main.dataset.html !== html) { main.dataset.html = html; main.innerHTML = html; }
+}
+
 // Another adviser's move (`second-opinion.json`), under this one's
 function showSecond(s) {
   const now = $(".now .foot");
@@ -563,6 +574,8 @@ const MORE = `<a href="#" data-more style="color:var(--gold)" title="Work it out
 
 function render(d) {
   last = d;
+  // (no analysis to show the details of)
+  if (d.status === "net") { if (FULL) setFull(false); return; }
   if (!FULL) return renderNow(d);
   if (d.status === "no_run") {
     $("#main").innerHTML = `<section><div class="empty">No run in progress (${esc(d.message)}).<br>Start or continue a run and this updates by itself.</div></section>` + goldSection(d.gold);
@@ -892,7 +905,7 @@ async function poll() {
     if (j.version !== version || hc !== highContrast) { version = j.version; highContrast = hc; render(got = j.data || got); }
     // (advice for a state the game has left isn't shown in the small view)
     document.body.classList.toggle("stale", j.fresh === false);
-    if (!FULL) showSecond(j.second);
+    if (!FULL) { if (got && got.status === "net") showOnly(j.second); else showSecond(j.second); }
     if (!FULL) $("#dot-now").className = "dot" + (j.busy ? " busy" : "");
   } catch (e) {
     if (!FULL) { document.body.classList.remove("stale"); $("#main").innerHTML = `<div class="now"><div class="do muted">Advisor closed</div><div class="also">Open the app again.</div></div>`; version = -1; }

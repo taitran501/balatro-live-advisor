@@ -69,7 +69,7 @@ pub fn run(save_dir: PathBuf, profile: u8, port: u16, open: bool, deadline: Opti
             std::process::exit(0);
         });
     }
-    let second = second_opinion(save_dir.clone(), profile);
+    let (second, only) = second_opinion(save_dir.clone(), profile);
     let shared = Arc::new(Mutex::new(Shared { body: r#"{"status":"starting"}"#.into(), deadline, ..Default::default() }));
 
     let beat_dir = save_dir.clone();
@@ -86,7 +86,10 @@ pub fn run(save_dir: PathBuf, profile: u8, port: u16, open: bool, deadline: Opti
         tx
     });
     // Watcher: poll the save's mtime; re-analyse after it settles (the game writes several times).
-    {
+    // With the other adviser alone (`only`) nothing is analysed here.
+    if only {
+        shared.lock().unwrap().body = r#"{"status":"net"}"#.into();
+    } else {
         let shared = shared.clone();
         std::thread::spawn(move || {
             let data = GameData::bundled();
@@ -455,28 +458,28 @@ pub fn run(save_dir: PathBuf, profile: u8, port: u16, open: bool, deadline: Opti
     Ok(())
 }
 
-/// Another adviser's move for the same state, for trying one beside this one. It's a program named
-/// in `second-opinion.json` (`{"command": [program, args...]}`, next to the calibration log): given a
-/// save's path per line, it answers each with a line of JSON, which the small view shows. Without the
-/// file there is none.
-fn second_opinion(save_dir: PathBuf, profile: u8) -> Arc<Mutex<Option<String>>> {
+/// Another program's move for the game's state, shown by the small view. It's named in
+/// `second-opinion.json` (next to the calibration log): `{"command": [program, args...]}`. Given a
+/// save's path per line, it answers each with a line of JSON. With `"only": true` its move is the
+/// only advice: the engine here analyses nothing, so it costs the computer almost nothing. Returns
+/// its latest answer, and whether it's the only one (never when it couldn't be started).
+fn second_opinion(save_dir: PathBuf, profile: u8) -> (Arc<Mutex<Option<String>>>, bool) {
     let answer = Arc::new(Mutex::new(None));
-    let Some(dir) = balatro_advisor::calibration::default_dir() else { return answer };
-    let Some(command) = std::fs::read(dir.join("second-opinion.json"))
-        .ok()
-        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-        .and_then(|v| serde_json::from_value::<Vec<String>>(v.get("command")?.clone()).ok())
-    else {
-        return answer;
+    let none = (answer.clone(), false);
+    let Some(dir) = balatro_advisor::calibration::default_dir() else { return none };
+    let Some(config) = std::fs::read(dir.join("second-opinion.json")).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()) else {
+        return none;
     };
-    let Some((program, args)) = command.split_first() else { return answer };
+    let Some(command) = config.get("command").and_then(|c| serde_json::from_value::<Vec<String>>(c.clone()).ok()) else { return none };
+    let only = config.get("only").and_then(|o| o.as_bool()).unwrap_or(false);
+    let Some((program, args)) = command.split_first() else { return none };
     let mut run = std::process::Command::new(program);
     run.args(args).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null());
     // no console window of its own (CREATE_NO_WINDOW)
     #[cfg(windows)]
     std::os::windows::process::CommandExt::creation_flags(&mut run, 0x0800_0000);
-    let Ok(mut child) = run.spawn() else { return answer };
-    let (Some(mut to), Some(from)) = (child.stdin.take(), child.stdout.take()) else { return answer };
+    let Ok(mut child) = run.spawn() else { return none };
+    let (Some(mut to), Some(from)) = (child.stdin.take(), child.stdout.take()) else { return none };
     let shown = answer.clone();
     std::thread::spawn(move || {
         let mut from = std::io::BufReader::new(from);
@@ -496,6 +499,12 @@ fn second_opinion(save_dir: PathBuf, profile: u8) -> Arc<Mutex<Option<String>>> 
             if std::fs::copy(&path, &copy).is_err() {
                 continue;
             }
+            // (the history the watcher would keep, when there's no watcher)
+            if only {
+                if let Ok(r) = save::load(&copy, GameData::bundled()) {
+                    keep_history(&path, &r);
+                }
+            }
             let mut line = String::new();
             let asked = std::io::Write::write_all(&mut to, format!("{}\n", copy.display()).as_bytes()).is_ok();
             if !asked || std::io::BufRead::read_line(&mut from, &mut line).map_or(true, |n| n == 0) {
@@ -504,9 +513,10 @@ fn second_opinion(save_dir: PathBuf, profile: u8) -> Arc<Mutex<Option<String>>> 
             // (only JSON reaches the page)
             *shown.lock().unwrap() = serde_json::from_str::<serde_json::Value>(&line).ok().map(|v| v.to_string());
         }
+        *shown.lock().unwrap() = Some(r#"{"error":"stopped"}"#.to_string());
         let _ = child.kill();
     });
-    answer
+    (answer, only)
 }
 
 /// The chance to win the blind being played, as the analysis has it (for the calibration log)
