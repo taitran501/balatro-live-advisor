@@ -1367,8 +1367,8 @@ static SOONER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::ne
 /// process: the page answers while the game is being played, and a shop's answer comes about a
 /// third sooner. Compared with the full budgets on 11 shops (antes 1 to 7), the top pick and where
 /// leaving ranks were the same in all. The shops' joker finds (`value::find_rounds`) and the
-/// tarots' target races went to fewer rounds later: on 4 shops and 3 blind selects (antes 3 to 7)
-/// every option kept its rank, its value within 0.004. Not for a hand: what using a held tarot now is worth
+/// tarots' target races went to fewer rounds later: on 8 shops and 3 blind selects (antes 3 to 7)
+/// every option kept its rank, its value within 0.01. Not for a hand: what using a held tarot now is worth
 /// against keeping it is close, and came out wrong on fewer.
 pub fn answer_sooner(on: bool) {
     SOONER.store(on, std::sync::atomic::Ordering::Relaxed);
