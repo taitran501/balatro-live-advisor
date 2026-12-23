@@ -223,7 +223,7 @@ struct Weights<'a>(HashMap<String, (Vec<usize>, &'a [u8])>);
 
 impl<'a> Weights<'a> {
     fn read(bytes: &'a [u8]) -> Option<Weights<'a>> {
-        let mut at = 0;
+        let mut at = 0usize;
         let mut take = |n: usize| {
             let part = bytes.get(at..at.checked_add(n)?)?;
             at += n;

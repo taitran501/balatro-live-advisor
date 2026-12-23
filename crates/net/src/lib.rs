@@ -7,7 +7,7 @@ mod model;
 use std::collections::HashMap;
 use std::path::Path;
 
-use balatro_advisor::lua::Value;
+use balatro_advisor::lua::{Key, Value};
 use serde_json::{Value as J, json};
 use sim::game::Game;
 use sim::obs::{self, ObsBuf, Op, OpOptions};
@@ -63,13 +63,17 @@ impl Net {
         let mut g = Game::from_dump(&parsed).map_err(|e| e.to_string())?;
         g.set_tracing(false);
 
-        let names: HashMap<i64, String> = save
-            .get("cardAreas")
-            .table()
-            .into_iter()
-            .flat_map(|t| &t.entries)
-            .flat_map(|(_, area)| area.get("cards").list())
-            .filter_map(|c| Some((c.get("sort_id").int()?, label(c))))
+        // (a loaded run numbers new cards from the start again, so a `sort_id` is only one
+        // card's within its area: a tarot you hold can share a card of the deck's)
+        let areas = save.get("cardAreas").table().into_iter().flat_map(|t| &t.entries);
+        let names: Names = areas
+            .filter_map(|(key, area)| match key {
+                Key::Str(name) => Some((name.clone(), area.get("cards"))),
+                Key::Int(_) => None,
+            })
+            .flat_map(|(name, cards)| {
+                cards.list().into_iter().filter_map(move |c| Some(((name.clone(), c.get("sort_id").int()?), label(c))))
+            })
             .collect();
 
         // Sorting or reordering the hand is no move to the player: take it and ask again.
@@ -86,6 +90,9 @@ impl Net {
         Ok(words(&code, &now, &names))
     }
 }
+
+/// Card names by the save's area and `sort_id`.
+type Names = HashMap<(String, i64), String>;
 
 /// A card's name as the player reads it.
 fn label(c: &Value) -> String {
@@ -112,14 +119,15 @@ fn label(c: &Value) -> String {
 }
 
 /// An action code ("play 5", "buy 1") as the move it is, with the names of its cards.
-fn words(code: &str, now: &J, names: &HashMap<i64, String>) -> J {
+fn words(code: &str, now: &J, names: &Names) -> J {
     let mut parts = code.split(' ');
     let op = parts.next().unwrap_or_default();
     let n: Vec<u64> = parts.filter_map(|p| p.parse().ok()).collect();
     let first = n.first().copied().unwrap_or(0);
     let at = |area: &str, i: u64| -> String {
-        let area = if area == "consumeables" { "consumables" } else { area };
-        now[area][i as usize]["sort_id"].as_i64().and_then(|id| names.get(&id)).cloned().unwrap_or_else(|| "?".to_string())
+        // (the simulator spells the consumables' area right, the game doesn't)
+        let dumped = if area == "consumeables" { "consumables" } else { area };
+        now[dumped][i as usize]["sort_id"].as_i64().and_then(|id| names.get(&(area.to_string(), id))).cloned().unwrap_or_else(|| "?".to_string())
     };
     let hand = |mask: u64| -> Vec<String> { (0..64).filter(|i| mask >> i & 1 == 1).map(|i| at("hand", i)).collect() };
     let targets = || n.get(1).map(|&m| hand(m)).unwrap_or_default();
