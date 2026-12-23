@@ -3436,6 +3436,7 @@ fn analyze_as_given(run: &RunState, data: &GameData, gold: Option<&GoldReport>, 
             }
         }
         rank_on_screen(&mut options, base_reach, now_rounds(&ctx), next_rounds(&ctx));
+        make_room(&mut options, run);
         let beside_pack = beside_pack(&options);
         // with a pack open, one that holds none of its picks (an Arcana, Spectral or Standard
         // pack) answers nothing on screen: none is made
@@ -3673,6 +3674,8 @@ fn analyze_as_given(run: &RunState, data: &GameData, gold: Option<&GoldReport>, 
         }
     }
     rank_on_screen(&mut options, base_reach, now_rounds(&ctx), next_rounds(&ctx));
+    // on the order shown: "sell X for it" holds only while X is ranked under it
+    make_room(&mut options, run);
     let beside_pack = beside_pack(&options);
     lap("ranking");
     // Skip or play the blind you're choosing now; in the shop (no pack open), the next blind
@@ -6694,7 +6697,6 @@ fn shop_options(
     }
     // (no skip among them: the open pack's is added with the other ways of keeping your money)
     rank_options(&mut out, base_reach, now_rounds(ctx), next_rounds(ctx));
-    make_room(&mut out, run);
     (out, tarots)
 }
 
