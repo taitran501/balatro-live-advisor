@@ -209,7 +209,14 @@ impl Card {
     /// `order_key`'s order without building the key: rank and suit first, the rest (formatted)
     /// only when both are equal. For hot loops.
     pub fn order_cmp(&self, other: &Card) -> std::cmp::Ordering {
-        other.rank.0.cmp(&self.rank.0).then((self.suit as u8).cmp(&(other.suit as u8))).then_with(|| self.order_key().2.cmp(&other.order_key().2))
+        other.rank.0.cmp(&self.rank.0).then((self.suit as u8).cmp(&(other.suit as u8))).then_with(|| {
+            // (two plain copies are the common case in a deck: nothing to format)
+            if self.order_eq(other) {
+                std::cmp::Ordering::Equal
+            } else {
+                self.order_key().2.cmp(&other.order_key().2)
+            }
+        })
     }
 
     /// Whether the two cards have the same `order_key`, without building it (every field equal;
@@ -547,6 +554,23 @@ mod tests {
                 c
             })
             .collect()
+    }
+
+    #[test]
+    fn cards_compare_as_their_keys_do() {
+        // `order_cmp` against `order_key`, plain copies (the short way) and changed cards alike.
+        // Fails if the short way takes two cards that print differently for equal.
+        let mut cards = hand("AS AS ?AS AS:glass AS:stone AH KS KS 2C 2C:steel");
+        let mut bonus = cards[0];
+        bonus.perma_bonus = 5.0;
+        let mut debuffed = cards[0];
+        debuffed.debuff = true;
+        cards.extend([bonus, bonus, debuffed]);
+        for a in &cards {
+            for b in &cards {
+                assert_eq!(a.order_cmp(b), a.order_key().cmp(&b.order_key()), "{a:?} {b:?}");
+            }
+        }
     }
 
     #[test]

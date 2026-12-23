@@ -37,6 +37,15 @@ pub(super) fn money_rounds() -> usize {
 pub(super) fn walks() -> usize {
     if super::sooner() { 600 } else { WALKS }
 }
+/// The rounds a joker the shops could offer is projected to Ante 8 on (`LongRun::find_long`):
+/// `LONG_ROUNDS`, or fewer for an answer that has to come while the game is being played. There
+/// are about 150 of them and only what they're worth together is read (a reroll, a pack, Judgement).
+pub(super) fn find_rounds() -> usize {
+    if super::sooner() { 16 } else { LONG_ROUNDS }
+}
+/// The rounds a board is projected to Ante 8 on (`LongRun::long_score`)
+const LONG_ROUNDS: usize = 48;
+
 /// A board without a chips joker will likely find one by Ante 8: the typical find in deck
 /// projections is then a +60 Chips joker, so card chips (Bonus, Stone) aren't valued as if
 /// that gap stayed open.
@@ -312,6 +321,10 @@ pub(super) struct LongRun<'a> {
     /// (`Spending::with_running_out`, a heuristic: from its first shop, as the long run reads
     /// them gone by Ante 8)
     pub runs_out: Vec<usize>,
+    /// Your board's projected rounds, what `l0` is the mean of
+    yours_rounds: Vec<f64>,
+    /// `l0` and `sell_base` on the first `find_rounds` rounds (`find_long`), computed once
+    find_base: OnceLock<(f64, Vec<Option<f64>>)>,
     /// `planet(h)` per hand type, computed once
     planets: OnceLock<Vec<f64>>,
     /// Your deck as it is, projected (`deck_stats`), computed once
@@ -782,6 +795,8 @@ impl<'a> LongRun<'a> {
             l0: 0.0,
             full: false,
             sell_base: vec![],
+            yours_rounds: vec![],
+            find_base: OnceLock::new(),
             runs_out: vec![],
             planets: OnceLock::new(),
             deck_base: OnceLock::new(),
@@ -921,7 +936,10 @@ impl<'a> LongRun<'a> {
                     lr.fates[i] = way;
                     lr.let_go[i] = Some(way);
                 }
-                None => break yours_spare,
+                None => {
+                    lr.yours_rounds = before_rs;
+                    break yours_spare;
+                }
             }
         };
         lr.past_kept = past_kept;
@@ -1987,12 +2005,17 @@ impl<'a> LongRun<'a> {
         self.long_score_more(b, (0, 0, 0), 0, 0.0)
     }
 
-    /// `long_score_more`'s full round stats (48 paired rounds)
+    /// `long_score_more`'s full round stats (`LONG_ROUNDS` paired rounds)
     fn long_stats_more(&self, b: &Board, more: (i64, i64, i64), slots: i64, lost: f64) -> crate::sim::Stats {
+        self.long_stats_on(b, more, slots, lost, LONG_ROUNDS)
+    }
+
+    /// `long_stats_more` on the first `rounds` rounds
+    fn long_stats_on(&self, b: &Board, more: (i64, i64, i64), slots: i64, lost: f64, rounds: usize) -> crate::sim::Stats {
         let sp = self.long_spec_for(b, more);
         // (less the planets lost to a slot taken for a while: `slot_taken_planets`)
         let seal = self.seal_planets_in_round(slots, &sp, b) - lost;
-        let stats = |b: &Board| self.ctx.odds_one(b, &sp, 48).1;
+        let stats = |b: &Board| self.ctx.odds_one(b, &sp, rounds).1;
         if seal == 0.0 {
             return stats(b);
         }
@@ -2042,6 +2065,12 @@ impl<'a> LongRun<'a> {
     /// on the board you'd hold: with `sold` (the joker the option replaces) gone and its sale
     /// counted, against the same baseline as the option (`ratio`).
     pub fn held_for(&self, cost: i64, sells: i64, rental: bool, j: &Joker, sold: Option<usize>, rounds: f64) -> f64 {
+        self.ratio(self.held_on(cost, sells, rental, j, sold, rounds, LONG_ROUNDS), sold)
+    }
+
+    /// `held_for`'s projected score, on the first `on` rounds
+    #[allow(clippy::too_many_arguments)]
+    fn held_on(&self, cost: i64, sells: i64, rental: bool, j: &Joker, sold: Option<usize>, rounds: f64, on: usize) -> f64 {
         let run = self.run;
         let rent = if rental { RENT_PER_ROUND * rounds } else { 0.0 };
         let back = sold.map_or(0, |i| run.jokers[i].sell_value) as f64;
@@ -2049,7 +2078,24 @@ impl<'a> LongRun<'a> {
         let p = self.project(&|k| Some(k) != sold, run.dollars);
         let past = self.past_cap(&p);
         let held = self.fill_long(p, None, earns - ((cost - sells) as f64) - rent + back);
-        self.ratio(self.long_score(&held) * past, sold)
+        self.long_stats_on(&held, (0, 0, 0), 0, 0.0, on).mean.max(1.0) * past
+    }
+
+    /// The By Ante 8 of a joker the shops could offer, at `cost`, `sold` (the joker it replaces)
+    /// sold: what `long_of` or, sold later for a typical find, `floor_for` makes of it, the
+    /// better, as a ratio (`ratio`), all of them on the same `find_rounds` rounds
+    pub fn find_long(&self, j: &Joker, sold: Option<usize>, cost: i64, sells: i64) -> f64 {
+        let n = find_rounds();
+        let (l0, sell_base) = self.find_base.get_or_init(|| {
+            if n >= LONG_ROUNDS || self.yours_rounds.len() < n {
+                return (self.l0, self.sell_base.clone());
+            }
+            let first = self.yours_rounds[..n].iter().sum::<f64>() / n as f64;
+            (first.max(1.0), par_map(&(0..self.sell_base.len()).collect::<Vec<_>>(), |&i| self.sell_base[i].map(|_| self.sold_base_on(&[i], n))))
+        });
+        let base = sold.and_then(|i| sell_base.get(i).copied().flatten()).unwrap_or(*l0);
+        let bought = self.long_of_on(j, self.grown_by_end(j), sold, cost, false, n);
+        bought.max(self.held_on(cost, sells, false, j, sold, 3.0, n)) / base
     }
 
     /// What a joker that changes a card you pick each round (`consumable::round_card_effect`;
@@ -2138,6 +2184,7 @@ impl<'a> LongRun<'a> {
     /// board with your first hand spent on it (DNA: a single card) in the share of rounds it
     /// changes a card in (a flow, at the price its race used), times what its deck makes your
     /// run worth. Any other joker: `long_score`.
+    #[cfg(test)]
     pub fn round_effect_long(&self, b: Board, key: &str) -> f64 {
         self.round_parts(key).into_iter().fold(self.long_score(&b), |v, x| v * x)
     }
@@ -2166,10 +2213,15 @@ impl<'a> LongRun<'a> {
     /// in each place on the money's walk: the baseline a joker bought in place of them is read on
     /// (`sell_base`, `pair_ratio`)
     fn sold_base(&self, sold: &[usize]) -> f64 {
+        self.sold_base_on(sold, LONG_ROUNDS)
+    }
+
+    /// `sold_base` on the first `on` rounds
+    fn sold_base_on(&self, sold: &[usize], on: usize) -> f64 {
         let p = self.project(&|k| !sold.contains(&k), self.run.dollars);
         let past = self.past_cap(&p);
         let back = sold.iter().map(|&i| self.run.jokers[i].sell_value as f64).fold(0.0, |a, x| a + x);
-        self.long_score(&self.fill_long(p, None, back)) * past
+        self.long_stats_on(&self.fill_long(p, None, back), (0, 0, 0), 0, 0.0, on).mean.max(1.0) * past
     }
 
     /// Your jokers at `swappable` a find may take the place of on the money's walk past the cap
@@ -2232,13 +2284,19 @@ impl<'a> LongRun<'a> {
     /// `long_of` with the joker as it is by Ante 8 given (`None`: used up, its slot filled like
     /// any empty one)
     fn long_of_grown(&self, j: &Joker, g: Option<Joker>, sell: Option<usize>, cost: i64, rental: bool) -> f64 {
+        self.long_of_on(j, g, sell, cost, rental, LONG_ROUNDS)
+    }
+
+    /// `long_of_grown` on the first `on` rounds
+    fn long_of_on(&self, j: &Joker, g: Option<Joker>, sell: Option<usize>, cost: i64, rental: bool, on: usize) -> f64 {
         let run = self.run;
         let back = sell.map_or(0, |i| run.jokers[i].sell_value) as f64;
         let rent = if rental { RENT_PER_ANTE } else { 0.0 };
         let p = self.project_as(&|k| Some(k) != sell, run.dollars, rent, None, Some(j), (0, 0, 0));
         let past = self.past_cap(&p);
         let b = self.fill_long(p, g, back - cost as f64);
-        self.round_effect_long(b, &j.key) * past
+        let score = self.long_stats_on(&b, (0, 0, 0), 0, 0.0, on).mean.max(1.0);
+        self.round_parts(&j.key).into_iter().fold(score, |v, x| v * x) * past
     }
 
     /// Two jokers on offer bought together (`advise.rs` `pair_options`): `js` each the joker as
@@ -2664,6 +2722,9 @@ impl<'a> LongRun<'a> {
         let rounds = |income: f64| {
             let set: Vec<Option<(Board, RoundStart)>> =
                 decks.iter().enumerate().map(|(k, d)| used[k].then(|| self.deck_round(d, self.run.dollars, money_once, income, self.seal_planets(d) * planets_share, (0, 0, 0)))).collect();
+            if let [Some((bb, start))] = &set[..] {
+                return crate::sim::round_results(bb, start, range.clone(), seed);
+            }
             range
                 .clone()
                 .map(|i| {

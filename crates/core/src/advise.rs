@@ -1366,7 +1366,9 @@ static SOONER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::ne
 /// Whether the analyses from here on value the long run on fewer rounds and walks, for the whole
 /// process: the page answers while the game is being played, and a shop's answer comes about a
 /// third sooner. Compared with the full budgets on 11 shops (antes 1 to 7), the top pick and where
-/// leaving ranks were the same in all. Not for a hand: what using a held tarot now is worth
+/// leaving ranks were the same in all. The shops' joker finds (`value::find_rounds`) and the
+/// tarots' target races went to fewer rounds later: on 4 shops and 3 blind selects (antes 3 to 7)
+/// every option kept its rank, its value within 0.004. Not for a hand: what using a held tarot now is worth
 /// against keeping it is close, and came out wrong on fewer.
 pub fn answer_sooner(on: bool) {
     SOONER.store(on, std::sync::atomic::Ordering::Relaxed);
@@ -1383,6 +1385,9 @@ const KEPT_HANDS: usize = 4;
 /// to matter: the pick is then valued on the full projection), and the budget as in Best play's.
 const TARGET_FIRST: usize = 16;
 const TARGET_MAX: usize = 128;
+/// `TARGET_MAX` where the answer has to come soon (`answer_sooner`); a screened tarot's race is
+/// then its first batch alone
+const TARGET_MAX_SOONER: usize = 32;
 const TARGET_BUDGET: &[(usize, usize)] = &[(16, 12), (32, 6), (64, 3)];
 /// The changes a target race's end races again on their own money, with no target
 /// (`target_race_budget`; a race of no more changes than this races them on it from the start):
@@ -3501,7 +3506,9 @@ fn analyze_as_given(run: &RunState, data: &GameData, gold: Option<&GoldReport>, 
     let long_mults: Vec<Option<f64>> = par_map(&pool_entries, |c| {
         let mut j = Joker::from_key(&c.key, data)?;
         j.edition = c.edition;
-        long_mult(&lr, c, &j, false, false, value::sell_value(c.cost, false)).map(|m| m.0)
+        // (as `long_mult`, on fewer rounds where the answer has to come soon: `find_rounds`)
+        let sell = if full && j.edition != Some(Edition::Negative) { Some(c.sell_index?) } else { None };
+        Some(lr.find_long(&j, sell, c.cost, value::sell_value(c.cost, false)))
     });
     for (c, m) in pool_entries.iter_mut().zip(long_mults) {
         c.long_mult = m;
@@ -7408,10 +7415,10 @@ fn tarot_values(
     let names = crate::model::hand_labels(&run.hand);
 
     let horizon = ctx.specs.iter().find(|x| x.horizon).cloned();
-    let full = TarotBudget { sims: (ctx.opts.sims / 2).max(100), first: TARGET_FIRST, cap: TARGET_MAX };
+    let full = TarotBudget { sims: (ctx.opts.sims / 2).max(100), first: TARGET_FIRST, cap: if sooner() { TARGET_MAX_SOONER } else { TARGET_MAX } };
     // the race's first batch stays the full one's (a first batch of 8 dropped the best targets:
     // register)
-    let screen = TarotBudget { sims: ctx.opts.screen_sims, first: TARGET_FIRST, cap: TAROT_SCREEN_ROUNDS };
+    let screen = TarotBudget { sims: ctx.opts.screen_sims, first: TARGET_FIRST, cap: if sooner() { TARGET_FIRST } else { TAROT_SCREEN_ROUNDS } };
     let board_for_deck = |d: &[Card]| board_with_deck(&ctx.base, d);
     // A screened change (fewer rounds) counts what it changes on its own rounds against your
     // deck on the same rounds, on top of your deck's value on the full rounds: paired, so how

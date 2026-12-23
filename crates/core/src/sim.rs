@@ -5955,20 +5955,122 @@ pub fn typical_hands_detail(b: &Board, deck: &[Card], hand_size: usize, samples:
         .collect()
 }
 
+/// The rounds already played, by what they're played on (`played_on`) and their own seed: a round
+/// is the same every time it's played on the same board, start and seed, and an analysis comes back
+/// to a board often (two finds that leave the same one, a joker taken out that another step took
+/// out too), as the next analysis of the same shop does. Two halves of up to `KEEP` rounds: once
+/// one is full the other's, the longer unused, go.
+#[derive(Default)]
+struct Played {
+    new: std::collections::HashMap<(u128, u64), RoundResult>,
+    old: std::collections::HashMap<(u128, u64), RoundResult>,
+}
+
+impl Played {
+    /// About 300 bytes a round: 25 MB at most, a shop's two or so
+    const KEEP: usize = 40_000;
+
+    fn get(&mut self, k: &(u128, u64)) -> Option<RoundResult> {
+        if let Some(r) = self.new.get(k) {
+            return Some(r.clone());
+        }
+        let r = self.old.remove(k)?;
+        self.put(*k, r.clone());
+        Some(r)
+    }
+
+    fn put(&mut self, k: (u128, u64), r: RoundResult) {
+        if self.new.len() >= Played::KEEP {
+            self.old = std::mem::take(&mut self.new);
+        }
+        self.new.insert(k, r);
+    }
+}
+
+static PLAYED: std::sync::Mutex<Option<Played>> = std::sync::Mutex::new(None);
+
+/// Whether the rounds played are kept (`Played`), for the whole process. Off by default: with them
+/// kept, how much work an analysis counts (`progress::Progress::with_budget`) depends on what was
+/// played before, its answer doesn't.
+pub fn remember_rounds(on: bool) {
+    let mut p = PLAYED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if on != p.is_some() {
+        *p = on.then(Played::default);
+    }
+}
+
+/// Whether a round on `b` can score by your money: Bull and Bootstraps read it, no other joker
+/// does (`engine::score`), nor a boss (The Ox and The Tooth take some), and Riff-raff can make one
+fn reads_money(b: &Board) -> bool {
+    b.jokers.iter().any(|j| matches!(j.key.as_str(), "j_bull" | "j_bootstraps" | "j_riff_raff"))
+}
+
+/// What a round is played on, as one number: every field of the board and the start, as they print
+/// (`Debug`: a number prints so it reads back the same), hashed twice over. Your money only where
+/// the round reads it (`reads_money`): a reroll changes nothing else about your board
+fn played_on(b: &Board, start: &RoundStart) -> u128 {
+    use std::hash::Hasher;
+    struct Both(std::hash::DefaultHasher, std::hash::DefaultHasher);
+    impl std::fmt::Write for Both {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            self.0.write(s.as_bytes());
+            self.1.write(s.as_bytes());
+            Ok(())
+        }
+    }
+    let mut h = Both(Default::default(), Default::default());
+    h.1.write_u8(1);
+    let poor;
+    let b = if reads_money(b) {
+        b
+    } else {
+        poor = Board { dollars: 0.0, ..b.clone() };
+        &poor
+    };
+    let _ = std::fmt::Write::write_fmt(&mut h, format_args!("{b:?}{start:?}"));
+    ((h.0.finish() as u128) << 64) | h.1.finish() as u128
+}
+
+/// The rounds seeded `seeds` on `b` from `start`, those in `kept` from there and the others played
+/// by `play` (given their places in `seeds`) and kept
+fn rounds_kept(kept: &std::sync::Mutex<Option<Played>>, b: &Board, start: &RoundStart, seeds: &[u64], play: impl Fn(&[usize]) -> Vec<RoundResult>) -> Vec<RoundResult> {
+    let lock = || kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let all = || (0..seeds.len()).collect::<Vec<_>>();
+    // (the oracle's rounds are another player's: `set_oracle`)
+    if ORACLE.with(std::cell::Cell::get) != 0 || lock().is_none() {
+        return play(&all());
+    }
+    let on = played_on(b, start);
+    let mut out: Vec<Option<RoundResult>> = match lock().as_mut() {
+        Some(p) => seeds.iter().map(|&s| p.get(&(on, s))).collect(),
+        None => return play(&all()),
+    };
+    let left: Vec<usize> = (0..seeds.len()).filter(|&i| out[i].is_none()).collect();
+    if !left.is_empty() {
+        let new = play(&left);
+        let mut p = lock();
+        for (&i, r) in left.iter().zip(new) {
+            if let Some(p) = p.as_mut() {
+                p.put((on, seeds[i]), r.clone());
+            }
+            out[i] = Some(r);
+        }
+    }
+    out.into_iter().flatten().collect()
+}
+
 /// Rounds `range` one by one, each drawing the same cards as round i of `round_odds`.
 pub fn round_results(b: &Board, start: &RoundStart, range: std::ops::Range<usize>, seed: u64) -> Vec<RoundResult> {
-    range.map(|i| sim_round(b, start, &mut Rng::new(seed.wrapping_add(i as u64 * 7919)))).collect()
+    let seeds: Vec<u64> = range.map(|i| seed.wrapping_add(i as u64 * 7919)).collect();
+    rounds_kept(&PLAYED, b, start, &seeds, |at| at.iter().map(|&i| sim_round(b, start, &mut Rng::new(seeds[i]))).collect())
 }
 
 /// Chance of beating a round, from `sims` simulations (same seed → same deals across boards).
 /// Simulations run in parallel; each has its own seed, so the result doesn't depend on
 /// how they're split across threads.
 pub fn round_odds(b: &Board, start: &RoundStart, sims: usize, seed: u64) -> (f64, Stats) {
-    let run_one = |i: usize| {
-        let mut rng = Rng::new(seed.wrapping_add(i as u64 * 7919));
-        sim_round(b, start, &mut rng)
-    };
-    let results: Vec<RoundResult> = crate::progress::par_chunks_split(sims, 16, run_one);
+    let seeds: Vec<u64> = (0..sims).map(|i| seed.wrapping_add(i as u64 * 7919)).collect();
+    let results = rounds_kept(&PLAYED, b, start, &seeds, |at| crate::progress::par_chunks_split(at.len(), 16, |k| sim_round(b, start, &mut Rng::new(seeds[at[k]]))));
     // Win chance on score alone: Mr. Bones' one-off save is reported separately (p_saved),
     // so it doesn't make a weak board look strong.
     let wins = results.iter().filter(|r| r.won).count();
@@ -6040,6 +6142,54 @@ mod tests {
             })
             .collect();
         Card::parse_list(&text.join(" ")).unwrap()
+    }
+
+    #[test]
+    fn a_round_kept_is_the_round_played() {
+        // With a cache of its own (the process' one counts in other tests' work): asked again, no
+        // round is played; more money is the same rounds, but with Bull another board's; and what
+        // comes back is always what playing gives. Fails if the key misses something a round reads.
+        let show = |r: &[RoundResult]| format!("{r:?}");
+        let mut deck = standard_deck();
+        shuffle(&mut deck, &mut Rng::new(3));
+        let start = RoundStart { deck, hand_size: 8, hands: 4, discards: 3, target: 900.0, ..Default::default() };
+        let seeds: Vec<u64> = (0..12).map(|i| 11 + i * 7919).collect();
+        for (jokers, money_read) in [(&["j_joker", "j_banner"][..], false), (&["j_joker", "j_bull"][..], true)] {
+            let kept = std::sync::Mutex::new(Some(Played::default()));
+            let ask = |b: &Board, start: &RoundStart, seeds: &[u64]| {
+                let played = std::cell::Cell::new(0);
+                let play = |at: &[usize]| {
+                    played.set(at.len());
+                    at.iter().map(|&i| sim_round(b, start, &mut Rng::new(seeds[i]))).collect::<Vec<_>>()
+                };
+                let got = rounds_kept(&kept, b, start, seeds, play);
+                let fresh: Vec<RoundResult> = seeds.iter().map(|&s| sim_round(b, start, &mut Rng::new(s))).collect();
+                assert_eq!(show(&got), show(&fresh), "{jokers:?}");
+                played.get()
+            };
+            let poor = sample_board(jokers);
+            let rich = Board { dollars: 40.0, ..poor.clone() };
+            assert_eq!(ask(&poor, &start, &seeds[..8]), 8);
+            assert_eq!(ask(&poor, &start, &seeds), 4, "only the new rounds");
+            assert_eq!(ask(&rich, &start, &seeds), if money_read { 12 } else { 0 });
+            assert_eq!(ask(&poor, &RoundStart { hands: 3, ..start.clone() }, &seeds), 12, "another start");
+        }
+    }
+
+    #[test]
+    fn the_rounds_kept_are_the_latest_used() {
+        // Past `KEEP` the older half goes, but what was asked for since
+        let r = || sim_round(&sample_board(&[]), &RoundStart { deck: standard_deck(), hand_size: 8, hands: 1, target: 1.0, ..Default::default() }, &mut Rng::new(1));
+        let (mut p, one) = (Played::default(), r());
+        for i in 0..Played::KEEP as u64 + 1 {
+            p.put((0, i), one.clone());
+        }
+        assert!(p.get(&(0, 7)).is_some(), "the other half still has it");
+        for i in 0..Played::KEEP as u64 {
+            p.put((1, i), one.clone());
+        }
+        assert!(p.get(&(0, 7)).is_some() && p.get(&(0, 8)).is_none());
+        assert!(p.new.len() <= Played::KEEP && p.old.len() <= Played::KEEP);
     }
 
     #[test]

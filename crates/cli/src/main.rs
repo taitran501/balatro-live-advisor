@@ -81,6 +81,9 @@ enum Cmd {
         /// Skip the style outlook
         #[arg(long)]
         no_outlook: bool,
+        /// Work on at most this many threads (0: one for each logical core)
+        #[arg(long, default_value_t = 0)]
+        threads: usize,
         /// Answer within about this many seconds with what the analysis has then (the races'
         /// leaders so far, a shop's first ranking, a blind select's answer so far), labelled in
         /// `time_limit`; steps that can't stop yet run on past it and say so
@@ -327,7 +330,8 @@ fn main() -> Result<()> {
                 println!("\nSaved {}. After playing it: balatro-advisor golden set {name} <score the game showed>", p.display());
             }
         }
-        Cmd::Analyze { sims, seed, file, quick, brief, sooner, no_outlook, deadline, budget } => {
+        Cmd::Analyze { sims, seed, file, quick, brief, sooner, no_outlook, threads, deadline, budget } => {
+            balatro_advisor::progress::use_threads(*threads);
             let (run, g) = match file {
                 Some(f) => (save::load(f, data)?, None),
                 None => {
@@ -345,6 +349,8 @@ fn main() -> Result<()> {
             });
             let opts = balatro_advisor::advise::Options { sims: *sims, seed: *seed, quick: *quick, brief: *brief, outlook: !*no_outlook, progress, ..Default::default() };
             balatro_advisor::advise::answer_sooner(*sooner);
+            // (a budget counts the work done: the same whatever was played before)
+            balatro_advisor::sim::remember_rounds(*sooner && budget.is_none());
             let a = balatro_advisor::advise::analyze(&run, data, g.as_ref(), &opts);
             println!("{}", serde_json::to_string_pretty(&a)?);
         }

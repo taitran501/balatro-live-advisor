@@ -453,6 +453,8 @@ fn pace(r: &save::RunState, quick: bool) {
     let share = if quick { threads / 2 } else if blind { threads / 4 } else { threads * 3 / 8 };
     progress::use_threads(share.max(2));
     advise::answer_sooner(!blind);
+    // (the next look at the same shop, after a reroll or a purchase, plays only what is new)
+    balatro_advisor::sim::remember_rounds(true);
 }
 
 /// What the page gets for an analysis: it, with what the small view says about the run beside it
