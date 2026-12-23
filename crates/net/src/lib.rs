@@ -52,7 +52,38 @@ impl Net {
         obs::decode(g, list.get(choice.op)?, CardMask::from_bits(choice.cards), u8::try_from(choice.dest).ok())
     }
 
-    /// The move for the save read: `{"verb", "what", "cards"}`, or `{"error"}`.
+    /// The next action that is a move to the player, and its code: sorting or reordering the
+    /// hand isn't one, so it is taken and the network asked again.
+    fn next(&self, g: &mut Game) -> Result<(Action, String), String> {
+        let mut tries = 0;
+        loop {
+            let action = self.action(g).ok_or("no move")?;
+            let code = action.to_string();
+            tries += 1;
+            if tries == 8 || !matches!(code.split(' ').next(), Some("sort" | "move_hand")) {
+                return Ok((action, code));
+            }
+            g.step(action).map_err(|e| e.to_string())?;
+        }
+    }
+
+    /// The purchase a sale is for, if the network goes on to one.
+    fn after_sale(&self, g: &mut Game, sale: Action, names: &Names) -> Option<J> {
+        let mut action = sale;
+        for _ in 0..4 {
+            g.step(action).ok()?;
+            let (next, code) = self.next(g).ok()?;
+            match code.split(' ').next()? {
+                "sell_joker" | "sell_consumable" => action = next,
+                "buy" | "buy_use" | "redeem" | "open" => return Some(words(&code, &dumped(g).ok()?, names)),
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// The move for the save read: `{"verb", "what", "cards"}`, with `"then"` (the same three)
+    /// for what a sale is for, or `{"error"}`.
     pub fn advise(&self, save: &Value) -> J {
         self.try_advise(save).unwrap_or_else(|e| json!({ "error": e }))
     }
@@ -76,19 +107,21 @@ impl Net {
             })
             .collect();
 
-        // Sorting or reordering the hand is no move to the player: take it and ask again.
-        let mut code = String::new();
-        for _ in 0..8 {
-            let action = self.action(&mut g).ok_or("no move")?;
-            code = action.to_string();
-            if !matches!(code.split(' ').next(), Some("sort" | "move_hand")) {
-                break;
+        let (action, code) = self.next(&mut g)?;
+        let mut out = words(&code, &dumped(&g)?, &names);
+        // (a sale alone says little)
+        if code.starts_with("sell") {
+            if let Some(then) = self.after_sale(&mut g, action, &names) {
+                out["then"] = then;
             }
-            g.step(action).map_err(|e| e.to_string())?;
         }
-        let now: J = serde_json::from_str(&g.to_dump().to_string()).map_err(|e| e.to_string())?;
-        Ok(words(&code, &now, &names))
+        Ok(out)
     }
+}
+
+/// The simulator's state, to find the cards an action names.
+fn dumped(g: &Game) -> Result<J, String> {
+    serde_json::from_str(&g.to_dump().to_string()).map_err(|e| e.to_string())
 }
 
 /// Card names by the save's area and `sort_id`.
