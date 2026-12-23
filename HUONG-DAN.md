@@ -1,5 +1,7 @@
 # Trợ lý Balatro (bản tiếng Việt)
 
+*English: see [README.md](README.md).*
+
 App đọc ván Balatro bạn đang chơi và khuyên nước đi: đánh hay bỏ lá nào, xếp joker thế nào, mua gì
 trong cửa hàng, có nên bỏ qua Thử Thách không. Fork từ
 [Timo425/balatro-advisor](https://github.com/Timo425/balatro-advisor) (giấy phép MIT).
@@ -31,7 +33,7 @@ Dưới lời khuyên chính là:
 ## Tốc độ và độ nặng máy
 
 - Câu trả lời đầu có sau khoảng 2–3 giây. Trong cửa hàng, app xem thêm các gói và đổi mới rồi chốt sau khoảng
-  10–16 giây, nên lời khuyên đầu có thể đổi khi còn dòng "Đang xem thêm…".
+  4–8 giây, nên lời khuyên đầu có thể đổi khi còn dòng "Đang xem thêm…".
 - Lúc đánh bài, ở màn hình nhỏ app chỉ tính nước đi rồi nghỉ. Các bảng trong **Chi tiết** (joker nên tìm, triển vọng
   từng lối chơi) tốn thêm nhiều lần như vậy, nên chỉ tính khi bạn mở phần đó. Trước Trùm mà không có gì để chọn cũng vậy.
 - Khi tính, app dùng tối đa một nửa số luồng của CPU, ở mức ưu tiên thấp hơn game, và gần như không dùng CPU

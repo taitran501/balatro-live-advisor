@@ -1,112 +1,139 @@
-# balatro-advisor
+# Balatro advisor, Vietnamese edition
 
-A local advisor for **Balatro**. It reads your run from the game's own files and
-shows, in a small window that updates as you play:
+A Windows app that reads the **Balatro** run you are playing and tells you what to do next: which
+cards to play or discard, how to order your jokers, what to buy in the shop, whether to skip a
+blind. The advice sits in a small always-on-top window over the game, in Vietnamese or English.
 
-- the **best play** for the hand you hold: which cards to play or discard, each move simulated
-  through the rest of the round, with your chance to win the blind;
-- your **chance to beat** each blind of the ante, simulated with your deck, hand
-  levels and jokers, plus the boss's effect and each blind's reward and skip tag;
-- how much of your score **each joker** carries, what selling it would cost, and the
-  **best joker order** when order matters;
-- **your options**: everything you can buy right now (jokers, planets, tarots, packs,
-  rerolls, vouchers) ranked by your win chance afterwards, with the money and interest
-  each leaves you. While a pack is open, its picks come first;
-- **worth finding in the shop**: every joker and tarot the shop can still offer, ranked for this
-  run, with the odds of seeing one that gets you to a target win chance;
-- a **style outlook**: which play style (flushes, pairs, held cards, …) has the most room,
-  as the best two jokers each could add, against a boss two antes ahead;
-- **money valued in the same terms**: what extra cash would buy over the coming shops
-  (Hermit, Temperance, economy vouchers);
-- the game's own **joker text** on hover (read from your install, with current values),
-  and your **Gold Stake sticker** progress.
+This is a fork of [Timo425/balatro-advisor](https://github.com/Timo425/balatro-advisor) (MIT),
+which does the hard part: the scoring engine and the simulations. This fork turns it into a
+one-click app for players of the Vietnamese-localised game, and makes it lighter to run beside it.
 
-Scoring is a line-by-line port of the game's own `evaluate_play` and joker code,
-covering the scoring effects of all 150 jokers. Win chances come from Monte Carlo
-round simulations with a simple play/discard policy (a heuristic, not perfect play).
-Long-range numbers (the style outlook, money value) are estimates, and are labelled as such.
+![The advisor in a shop at Ante 4: the blinds ahead, the jokers' shares, the shop's options ranked against the boss, and the jokers worth finding](docs/images/advisor-shop.png)
 
-![The advisor window in a shop at Ante 4: the blinds ahead, the jokers' shares, the shop's options ranked against the boss, and the jokers worth finding in the shop](docs/images/advisor-shop.png)
+*The full view, in English (screenshot from the original project).*
 
-In a blind, the best play for the hand you hold (here against The Arm, which lowers the level of
-the hand you play):
+## What it tells you
 
-![Best play: a Full House, Queens over Sevens, 100% to win the blind](docs/images/best-play-full-house.png)
+- **In a blind**: the best play or discard for your hand, with your chance to win the blind.
+- **In a shop or an open pack**: everything you can buy, sell or pick, ranked by what it does for
+  the run, with the money each leaves you. Free items are pointed out.
+- **At a blind select**: play or skip, with every skip tag valued.
+- **Consumables you hold**: use now (and on which cards), or keep until when.
+- **Your build**: the hand type your jokers favour, what to look for, and what is worth changing
+  direction for.
+- **Details** (one click): all the numbers behind it, and an English / Tiếng Việt switch.
 
-Built against Balatro 1.0.1o, on Linux (Steam + Proton) and Windows. A one-person project, still
-changing often.
+## What this fork adds
 
-## Benchmark: the advice playing on its own
+- `balatro-tro-ly.exe`: opens the window by itself, no terminal, and exits when you close it.
+- A small view that shows only the next decision.
+- A Vietnamese interface. Card names come from your own install, so they match a localised game.
+- Values for skip tags the original left out (edition tags, Top-up, Orbital, D6, Coupon and more).
+- Less waiting and less CPU, see [Speed](#speed).
+- Every build and test runs on GitHub Actions.
 
-A bot (`tools/botrun.py`, see [docs/development.md](docs/development.md#the-bot)) plays 25 fixed
-seeds on **Anaglyph Deck at Gold Stake**—the game's hardest stake—taking the advisor's top choice
-at every shop, pack, blind and hand, with no human overrides or restarts.
+## Install
 
-As of December 2026, the bot wins **2 of 25** runs and reaches past Ante 5 in **9 of 25** (up from
-0 wins and 0 past Ante 5 in October 2026). With 25 seeds a few runs either way can be luck; for
-context, the author wins about 1 in 7 Gold Stake runs on this deck with the advisor's help.
+**Download**: open the latest successful run under
+[Actions](https://github.com/taitran501/balatro-tro-ly/actions/workflows/build.yml), and get the
+`balatro-tro-ly` artifact (GitHub asks you to sign in). It needs a CPU with AVX2 (most PCs since 2013).
 
-**Speed** on a 6-core AMD Ryzen 5 5600: a first answer for a hand appears in ~5 s (full analysis
-in ~30 s), and a shop takes ~35 s. The advisor window updates live with its best answer so far.
+**Or build it** with [Rust](https://rustup.rs) and the MSVC C++ build tools:
 
-## Install and run
-
-Needs Rust ([rustup](https://rustup.rs)).
-
-```bash
-git clone https://github.com/Timo425/balatro-advisor && cd balatro-advisor
-cargo install --path crates/cli
-balatro-advisor ui          # opens the advisor window (Chrome/Chromium app window, else your browser; Edge on Windows)
+```powershell
+git clone https://github.com/taitran501/balatro-tro-ly
+cd balatro-tro-ly
+cargo build --release
 ```
 
-On Windows, Rust needs the MSVC C++ build tools (`winget install Microsoft.VisualStudio.2022.BuildTools`
-with the "Desktop development with C++" workload).
+Then run `target\release\balatro-tro-ly.exe`, or make a desktop shortcut to it:
 
-The save folder is found automatically on Linux (Steam + Proton) and Windows
-(`%APPDATA%\Balatro`). Override with `--save-dir`, the `BALATRO_DIR` env var, or
-`save_dir` in `~/.config/balatro-advisor/config.toml`. The advisor's own data (history,
-calibration) lives in `~/.local/share/balatro-advisor/` (`$XDG_DATA_HOME`; on Windows under
-`%USERPROFILE%`).
+```powershell
+powershell -ExecutionPolicy Bypass -File tools\tao-shortcut.ps1
+```
 
-### Optional: live updates (Lovely mod)
+Start the app, then play as usual.
 
-Without a mod, the game only writes its save at checkpoints (entering the shop,
-each new hand…), so buys, sells and consumables show up late. The included
-**advisor-live** mod writes the current state twice a second instead:
+### Optional: live updates
 
-1. Install [Lovely](https://github.com/ethangreen-dev/lovely-injector) (on Linux/Proton,
-   Steam launch option `WINEDLLOVERRIDES="version=n,b" %command%`).
+The game only saves at checkpoints (each hand or discard, entering or rerolling a shop, a blind
+select). Purchases and the cards in an opened pack show up late or not at all. The included
+`advisor-live` mod writes the run's state twice a second instead:
+
+1. Download [Lovely](https://github.com/ethangreen-dev/lovely-injector/releases) and copy its
+   DLL (`winmm.dll` at the time of writing) into the game's folder.
 2. Copy `mod/advisor-live` into `%APPDATA%\Balatro\Mods\`.
+3. Restart the game.
 
-It only serialises the run the same way the game's own `save_run()` does; it doesn't
-change gameplay. Don't combine it with Steamodded if you care about achievements:
-Steamodded turns them off, Lovely alone does not.
+To remove it, delete that DLL. The mod only writes out the run; it does not change gameplay.
 
-## Other commands
+## How it works
 
-```bash
-balatro-advisor analyze            # the full analysis as JSON (for scripts / AI agents)
-balatro-advisor state [--json]     # the parsed run
-balatro-advisor gold               # Gold Stake stickers you're missing
-balatro-advisor score --hand 1,2,5 --trace          # score cards from your hand, step by step
+1. It reads your run from the game's save (or the mod's file): deck, jokers, hand levels, money,
+   shop, blinds.
+2. For each choice, it builds the run you would have after it, and plays the coming blinds many
+   times with shuffled decks. Scoring is a port of the game's own code, with all 150 jokers.
+3. Every choice is played on the **same shuffles**, so the difference between two choices is the
+   choice, not luck.
+4. It combines the chance to survive this ante, the strength at the next ante's boss and a
+   projection to Ante 8 into one ranking.
+
+Win chances come from simulations with a simple playing policy, not perfect play. Long-range
+values are estimates, and are labelled so.
+
+## Speed
+
+Nearly all the time goes into simulated rounds, so the fork plays fewer of them where that does not
+change the advice:
+
+- **No round is played twice.** The same board, deck and shuffle always give the same round, and
+  15–19% of a shop's simulation work was repeats, so results are kept in memory.
+- **Fewer rounds for what only counts as an average**, such as the ~150 jokers a later shop
+  could offer.
+- **Only what is on screen.** The small view skips the tables that only Details shows.
+
+Time to the full answer in a shop, on a laptop i5-12500H with 6 of its 16 threads:
+
+| Shop | Previous build | Now | Simulation work |
+| --- | --- | --- | --- |
+| Ante 3 | 5.3 s | 4.0 s | −26% |
+| Ante 5 | 8.2 s | 6.6 s | −32% |
+| Ante 6, round 12 | 9.8 s | 7.6 s | −30% |
+| Ante 6, round 13 | 9.4 s | 7.3 s | −35% |
+
+Compared on 8 shops from one real run, every option kept its rank and its value moved by less than
+0.01. Going further (200 main rounds instead of 300) reordered options in 3 of 4 shops, so it stays
+at 300. Times grow when the laptop is hot and lowers its clock.
+
+The app runs below the game's priority, on at most half of the CPU's threads (about a third in a
+shop), and idles when nothing changes.
+
+## Privacy
+
+The app only reads the game's files. It keeps its history and logs on your PC
+(`%USERPROFILE%\.local\share\balatro-advisor`), and its page is served to your own machine only
+(`127.0.0.1:7777`).
+
+## Command line and development
+
+`balatro-advisor.exe` is the original command-line tool:
+
+```powershell
+balatro-advisor analyze            # the full analysis as JSON
+balatro-advisor state --json       # the parsed run
 balatro-advisor score "KS KH:glass 5D:stone" --held "KD:steel"
-balatro-advisor whatif --sell misprint --add cavendish   # a plan vs the blinds ahead
-balatro-advisor bench              # engine timings
+balatro-advisor whatif --sell misprint --add cavendish
 ```
 
-Card notation: `KS`, `10H`, plus `:modifiers`: `bonus mult wild glass steel stone gold
-lucky`, `foil holo poly`, `red blue goldseal purple`, `debuff`, `+N` (perma chips).
+- [docs/development.md](docs/development.md): building, tests, the parity check against the game's code, the bot
+- [docs/design.md](docs/design.md): how the advice decides
+- `crates/core`: engine, simulation and advice · `crates/cli`: the app, its page and the command line
+- [HUONG-DAN.md](HUONG-DAN.md): hướng dẫn tiếng Việt (user guide in Vietnamese)
 
-Building, the tests, the parity check against the game's own code and the bot are in
-[docs/development.md](docs/development.md); how the advice decides is in
-[docs/design.md](docs/design.md).
+The docs come from the original project, and some parts describe its own setup.
 
-## Notes
+## Credits
 
-- Written almost entirely with AI coding agents (Claude Code), reviewed and play-tested by a
-  human; their working rules are `CLAUDE.md` and their work queue `docs/queue.md`.
-- Real save and profile files are never committed: the replay tests' real runs live in a
-  private repo.
-- Not affiliated with LocalThunk or Playstack. Balatro is © LocalThunk. This repo
-  ships no game code or assets; `data/game.json` holds only names and numbers.
-- MIT licensed, see [LICENSE](LICENSE).
+Original project by [Timo425](https://github.com/Timo425/balatro-advisor). Written largely with AI
+coding agents. Not affiliated with LocalThunk or Playstack; Balatro is © LocalThunk. The repo ships
+no game code or art. MIT licensed, see [LICENSE](LICENSE).
