@@ -104,6 +104,7 @@
   .now .do { font-size: 21px; font-weight: 800; line-height: 1.25; }
   .now .do .verb { color: var(--gold); }
   .now .do .card { font-size: 21px; padding: 4px 9px; border-radius: 7px; display: inline-block; margin: 2px 1px; }
+  .now .do .card.facedown, .now .also .card.facedown { background: #263d38; color: var(--text); border: 1px solid var(--line); }
   .now .pre { font-size: 14px; margin-bottom: 7px; }
   .now .pre .card, .now .also .card { display: inline-block; padding: 1px 6px; }
   .now .free { margin-top: 7px; font-size: 14px; color: var(--muted); } .now .free div + div { margin-top: 3px; } .now .free b { color: var(--text); } .now .free .key { color: var(--gold); font-weight: 700; }
@@ -548,7 +549,10 @@ function renderNow(d) {
 
 // The network's move, the only advice when its weights are there
 function showOnly(s) {
-  const cards = (cs) => (cs || []).map((c) => `<span class="card" style="color:${suitColour(c)}">${esc(c)}</span>`).join("");
+  const cards = (cs) => (cs || []).map((c) => {
+    const down = c.startsWith("? #");
+    return `<span class="card${down ? " facedown" : ""}"${down ? "" : ` style="color:${suitColour(c)}"`}>${esc(c)}</span>`;
+  }).join("");
   const t = s && s.then;
   const then = t ? `<div class="also"><span>then</span> <span>${esc(t.verb)}</span> <b>${esc(t.what)}</b> ${cards(t.cards)}</div>` : "";
   const advice = !s ? `<div class="do muted">Thinking…</div>`

@@ -75,7 +75,7 @@ impl Net {
             let (next, code) = self.next(g).ok()?;
             match code.split(' ').next()? {
                 "sell_joker" | "sell_consumable" => action = next,
-                "buy" | "buy_use" | "redeem" | "open" => return Some(words(&code, &dumped(g).ok()?, names)),
+                "buy" | "buy_use" | "redeem" | "open" | "pick" | "use" => return Some(words(&code, &dumped(g).ok()?, names)),
                 _ => return None,
             }
         }
@@ -160,7 +160,15 @@ fn words(code: &str, now: &J, names: &Names) -> J {
     let at = |area: &str, i: u64| -> String {
         // (the simulator spells the consumables' area right, the game doesn't)
         let dumped = if area == "consumeables" { "consumables" } else { area };
-        now[dumped][i as usize]["sort_id"].as_i64().and_then(|id| names.get(&(area.to_string(), id))).cloned().unwrap_or_else(|| "?".to_string())
+        let card = &now[dumped][i as usize];
+        if card["facing"].as_str() == Some("back") {
+            return match area {
+                "hand" => format!("? #{}", i + 1),
+                "jokers" => format!("Joker #{}", i + 1),
+                _ => format!("Card #{}", i + 1),
+            };
+        }
+        card["sort_id"].as_i64().and_then(|id| names.get(&(area.to_string(), id))).cloned().unwrap_or_else(|| "?".to_string())
     };
     let hand = |mask: u64| -> Vec<String> { (0..64).filter(|i| mask >> i & 1 == 1).map(|i| at("hand", i)).collect() };
     let targets = || n.get(1).map(|&m| hand(m)).unwrap_or_default();
@@ -192,5 +200,61 @@ fn words(code: &str, now: &J, names: &Names) -> J {
         "move_hand" => json!({"verb": "Move", "what": format!("{} to place {}", at("hand", first), n.get(1).copied().unwrap_or(0) + 1)}),
         "sort" => json!({"verb": "Sort the hand", "what": if first != 0 { "by suit" } else { "by rank" }}),
         _ => json!({ "verb": code }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn facedown_hand_cards_show_positions_only() {
+        let mut names = Names::new();
+        let labels = ["A♠", "Q♦", "9♥", "6♠", "5♥", "4♥", "2♥", "2♦"];
+        let hand: Vec<J> = labels
+            .iter()
+            .enumerate()
+            .map(|(i, lbl)| {
+                let id = 100 + i as i64;
+                names.insert(("hand".to_string(), id), (*lbl).to_string());
+                json!({ "sort_id": id, "facing": "back" })
+            })
+            .collect();
+        let now = json!({ "hand": hand });
+        let out = words("play 151", &now, &names);
+        assert_eq!(out["verb"], "Play");
+        assert_eq!(out["cards"], json!(["? #1", "? #2", "? #3", "? #5", "? #8"]));
+        let raw = out.to_string();
+        for lbl in labels {
+            assert!(!raw.contains(lbl), "leaked hidden card {lbl} in {raw}");
+        }
+    }
+
+    #[test]
+    fn mixed_facedown_and_faceup_hand() {
+        let mut names = Names::new();
+        names.insert(("hand".to_string(), 1), "A♠".to_string());
+        names.insert(("hand".to_string(), 2), "Q♦".to_string());
+        let now = json!({
+            "hand": [
+                { "sort_id": 1, "facing": "back" },
+                { "sort_id": 2, "facing": "front" }
+            ]
+        });
+        let out = words("play 3", &now, &names);
+        assert_eq!(out["cards"], json!(["? #1", "Q♦"]));
+    }
+
+    #[test]
+    fn facedown_joker_does_not_leak_name() {
+        let mut names = Names::new();
+        names.insert(("jokers".to_string(), 10), "Blueprint".to_string());
+        let now = json!({
+            "jokers": [{ "sort_id": 10, "facing": "back" }]
+        });
+        let out = words("sell_joker 0", &now, &names);
+        assert_eq!(out["verb"], "Sell");
+        assert_eq!(out["what"], "Joker #1");
+        assert!(!out.to_string().contains("Blueprint"));
     }
 }

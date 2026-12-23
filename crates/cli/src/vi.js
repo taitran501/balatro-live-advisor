@@ -212,6 +212,8 @@ const cardWith = (m) => `${m[1]} (${m[2].match(/\[\w+\]|\(\w+\)|<\w+ seal>|\+[\d
 // Tokens: {N} a name, {n} a number with its signs, {*} anything (short), {**} anything at all.
 // The groups are $1, $2…; `=1` translates group 1 on its own first.
 const RULES = [
+  ["{*} to place (\\d+)", "=1 vào vị trí $2"],
+  ["Card #(\\d+)", "Thẻ #$1"],
   ["((?:10|[2-9JQKA])[♠♥♣♦])((?: \\[\\w+\\]| \\(\\w+\\)| <\\w+ seal>| \\+[\\d.]+ perma| DEBUFFED)+)", cardWith],
   // header, status
   ["analysing… step {n} of {n}, (\\d+) (s|min)(?: \\(a newer state from the game stops it\\))?", (m) => `đang phân tích… bước ${m[1]}/${m[2]}, ${m[3]} ${m[4] === "s" ? "giây" : "phút"}`],

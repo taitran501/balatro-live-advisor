@@ -846,7 +846,26 @@ pub fn running(port: u16) -> bool {
     let mut answer = Vec::new();
     let _ = s.write_all(format!("GET /api/analysis HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").as_bytes());
     let _ = s.read_to_end(&mut answer);
-    String::from_utf8_lossy(&answer).contains(r#"{"boot":"#)
+    is_advisor(&answer)
+}
+
+/// Whether `/api/analysis` answered: only an advisor's answer carries `boot`, wherever it stands.
+fn is_advisor(answer: &[u8]) -> bool {
+    String::from_utf8_lossy(answer).contains(r#""boot":""#)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_advisor;
+
+    #[test]
+    fn an_advisor_is_known_by_its_boot_wherever_it_stands() {
+        assert!(is_advisor(br#"HTTP/1.1 200 OK
+
+{"net":{"verb":"Cash out"},"boot":"1798043306998","version":0}"#));
+        assert!(is_advisor(br#"{"boot":"1","version":0}"#));
+        assert!(!is_advisor(b"HTTP/1.1 404 Not Found\r\n\r\nnot found"));
+    }
 }
 
 /// A chromeless app window (Edge `--app`: it comes with Windows). `start` finds Edge through
