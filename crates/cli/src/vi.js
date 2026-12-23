@@ -7,7 +7,14 @@
 // 3. A rule for the whole piece (RULES), else word groups inside it (WORDS).
 // A text nothing matches stays in English.
 
-const VI_ON = (() => { try { return localStorage.getItem("lang") !== "en"; } catch (e) { return true; } })();
+// The language chosen on the page; until one is, Vietnamese for a system set to it or in Vietnam
+const VI_ON = (() => {
+  try {
+    const chosen = localStorage.getItem("lang");
+    if (chosen) return chosen === "vi";
+  } catch (e) {}
+  return navigator.languages.some((l) => l.startsWith("vi")) || /Saigon|Ho_Chi_Minh/.test(Intl.DateTimeFormat().resolvedOptions().timeZone);
+})();
 
 function switchLanguage() {
   try { localStorage.setItem("lang", VI_ON ? "en" : "vi"); } catch (e) {}

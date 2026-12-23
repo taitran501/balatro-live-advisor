@@ -1195,6 +1195,15 @@ fn pressed_and_scored(b: &mut Board, played: &[Card], held: &mut Vec<Card>, seed
     score::score_pressed_in(b, order.as_deref(), played, held, rolls, false)
 }
 
+/// The board after `played` is played with `held` left in hand, the hand it made and what it
+/// scored: one draw of what chance decides
+pub(crate) fn board_after(b: &Board, played: &[Card], held: &[Card]) -> (Board, HandType, f64) {
+    let (mut b, mut held, mut money) = (b.clone(), held.to_vec(), 0.0);
+    let o = pressed_and_scored(&mut b, played, &mut held, &Rng::new(1), &mut Rng::new(1), &mut money);
+    b.after_hand(&o);
+    (b, o.hand, o.score)
+}
+
 /// The Hook's discard (`hook_pick`), its money and the places of the jokers it ate (Ramen)
 fn boss_takes_held(b: &mut Board, held: &mut Vec<Card>, rng: &Rng) -> (f64, Vec<usize>) {
     if !b.blind.active("bl_hook") {
@@ -5751,6 +5760,30 @@ pub fn grown_over(b: &Board, starts: &[RoundStart], checkpoints: &[usize], chain
     if !counted.contains(&true) || checkpoints.is_empty() || starts.is_empty() {
         return vec![None; b.jokers.len()];
     }
+    let kept = || GROWN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if kept().is_none() || ORACLE.with(std::cell::Cell::get) != 0 {
+        return grown(b, starts, checkpoints, chains, seed, &counted);
+    }
+    let read: Vec<(Board, RoundStart)> = starts.iter().map(|s| as_read(b, s)).collect();
+    // (played on what every one of the rounds reads, as `rounds_kept` does)
+    let same = starts.iter().all(|s| s.fresh) && read.iter().all(|(x, _)| format!("{x:?}") == format!("{:?}", read[0].0));
+    let (on, starts) = if same { (read[0].0.clone(), read.into_iter().map(|x| x.1).collect()) } else { (b.clone(), starts.to_vec()) };
+    let key = hashed(format_args!("{on:?}{starts:?}{checkpoints:?}{chains}/{seed}"));
+    if let Some(g) = kept().as_ref().and_then(|m| m.get(&key)) {
+        return g.clone();
+    }
+    let g = grown(&on, &starts, checkpoints, chains, seed, &counted);
+    if let Some(m) = kept().as_mut() {
+        if m.len() >= KEEP_GROWN {
+            m.clear();
+        }
+        m.insert(key, g.clone());
+    }
+    g
+}
+
+/// `grown_over`, played (`counted`: which jokers it's for)
+fn grown(b: &Board, starts: &[RoundStart], checkpoints: &[usize], chains: usize, seed: u64, counted: &[bool]) -> Vec<Option<JokerGrowth>> {
     let last = *checkpoints.last().expect("checkpoints");
     // each run's jokers at each checkpoint (`None`: used up), by place on the board
     let chain = |c: usize| -> Vec<Vec<Option<[f64; 3]>>> {
@@ -5967,8 +6000,9 @@ struct Played {
 }
 
 impl Played {
-    /// About 300 bytes a round: 25 MB at most, a shop's two or so
-    const KEEP: usize = 40_000;
+    /// About 300 bytes a round: 70 MB at most. A late ante's shop is 80,000 rounds, and the one
+    /// worked out ahead has to be there still once that shop's own are played
+    const KEEP: usize = 120_000;
 
     fn get(&mut self, k: &(u128, u64)) -> Option<RoundResult> {
         if let Some(r) = self.new.get(k) {
@@ -5988,27 +6022,108 @@ impl Played {
 }
 
 static PLAYED: std::sync::Mutex<Option<Played>> = std::sync::Mutex::new(None);
+/// Rounds whose targets are drawn as they start (`rounds_drawn`): the same board, start and seed
+/// play another round there
+static DRAWN: std::sync::Mutex<Option<Played>> = std::sync::Mutex::new(None);
+/// How jokers grew (`grown_over`), by the board and all it was asked with
+static GROWN: std::sync::Mutex<Option<std::collections::HashMap<u128, Vec<Option<JokerGrowth>>>>> = std::sync::Mutex::new(None);
+/// How many of them are kept before all go
+const KEEP_GROWN: usize = 4_000;
 
 /// Whether the rounds played are kept (`Played`), for the whole process. Off by default: with them
 /// kept, how much work an analysis counts (`progress::Progress::with_budget`) depends on what was
 /// played before, its answer doesn't.
 pub fn remember_rounds(on: bool) {
-    let mut p = PLAYED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if on != p.is_some() {
-        *p = on.then(Played::default);
+    fn set<T: Default>(kept: &std::sync::Mutex<Option<T>>, on: bool) {
+        let mut p = kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if on != p.is_some() {
+            *p = on.then(T::default);
+        }
     }
+    set(&PLAYED, on);
+    set(&DRAWN, on);
+    set(&GROWN, on);
 }
 
-/// Whether a round on `b` can score by your money: Bull and Bootstraps read it, no other joker
-/// does (`engine::score`), nor a boss (The Ox and The Tooth take some), and Riff-raff can make one
-fn reads_money(b: &Board) -> bool {
-    b.jokers.iter().any(|j| matches!(j.key.as_str(), "j_bull" | "j_bootstraps" | "j_riff_raff"))
+/// `b` and `start` with what a round played on them never reads at its plainest, so two that play
+/// the same round are one key (`played_on`): the same shop after a reroll, a purchase or a pack,
+/// and the shop worked out ahead, before the last hand is scored (`ahead::shop_after`).
+/// - Your money: Bull and Bootstraps read it, no other joker does (`engine::score`), nor a boss
+///   (The Ox and The Tooth take some).
+/// - On a fresh round, what its start sets again (`Board::new_round`, `play_round`): hands and
+///   discards left and used, each hand's plays this round.
+/// - There too, what only some jokers and bosses read, without them: the hands played (Loyalty
+///   Card), each hand's plays in the run (Supernova, Obelisk), the round targets (The Idol,
+///   Ancient Joker, Castle, Mail-In Rebate), the most played hand (The Ox), what a joker sells for
+///   (Swashbuckler), the cards played this ante (The Pillar; The Hook's pick hashes them,
+///   `Card::order_key`; goals that count them).
+///
+/// All of it is kept with Riff-raff, whose jokers can be any of those.
+fn as_read(b: &Board, start: &RoundStart) -> (Board, RoundStart) {
+    let (mut b, mut start) = (b.clone(), start.clone());
+    let has = |b: &Board, keys: &[&str]| b.jokers.iter().any(|j| keys.contains(&j.key.as_str()));
+    if has(&b, &["j_riff_raff"]) {
+        return (b, start);
+    }
+    if !has(&b, &["j_bull", "j_bootstraps"]) {
+        b.dollars = 0.0;
+    }
+    if !start.fresh {
+        return (b, start);
+    }
+    (b.hands_left, b.discards_left, b.discards_used) = (0, 0, 0);
+    for l in &mut b.levels {
+        l.played_this_round = 0;
+    }
+    if b.goals.is_some() {
+        return (b, start);
+    }
+    let meets = |keys: &[&str]| keys.contains(&start.blind.as_str()) || start.pool.iter().flat_map(|p| p.iter()).any(|(k, _)| keys.contains(&k.as_str()));
+    let (ox, played) = (meets(&["bl_ox"]), meets(&["bl_pillar", "bl_hook"]));
+    if !has(&b, &["j_loyalty_card"]) {
+        b.hands_played = 0;
+    }
+    if !has(&b, &["j_supernova", "j_obelisk"]) {
+        for l in &mut b.levels {
+            l.played = 0;
+        }
+    }
+    if !has(&b, &["j_idol"]) {
+        b.idol = None;
+    }
+    if !has(&b, &["j_ancient"]) {
+        b.ancient_suit = None;
+    }
+    if !has(&b, &["j_castle"]) {
+        b.castle_suit = None;
+    }
+    if !has(&b, &["j_mail"]) {
+        b.mail_rank = None;
+    }
+    if !ox {
+        b.most_played = None;
+    }
+    if !has(&b, &["j_swashbuckler"]) {
+        for j in &mut b.jokers {
+            j.sell_value = 0.0;
+        }
+    }
+    if !played {
+        b.played_ante.clear();
+        for c in start.hand.iter_mut().chain(&mut start.deck) {
+            c.played_this_ante = false;
+        }
+    }
+    (b, start)
 }
 
-/// What a round is played on, as one number: every field of the board and the start, as they print
-/// (`Debug`: a number prints so it reads back the same), hashed twice over. Your money only where
-/// the round reads it (`reads_money`): a reroll changes nothing else about your board
+/// What a round is played on, as one number: every field of the board and the start (`as_read`)
 fn played_on(b: &Board, start: &RoundStart) -> u128 {
+    hashed(format_args!("{b:?}{start:?}"))
+}
+
+/// What prints as one number, hashed twice over (`Debug`: a number prints so it reads back the same)
+fn hashed(what: std::fmt::Arguments) -> u128 {
     use std::hash::Hasher;
     struct Both(std::hash::DefaultHasher, std::hash::DefaultHasher);
     impl std::fmt::Write for Both {
@@ -6020,34 +6135,31 @@ fn played_on(b: &Board, start: &RoundStart) -> u128 {
     }
     let mut h = Both(Default::default(), Default::default());
     h.1.write_u8(1);
-    let poor;
-    let b = if reads_money(b) {
-        b
-    } else {
-        poor = Board { dollars: 0.0, ..b.clone() };
-        &poor
-    };
-    let _ = std::fmt::Write::write_fmt(&mut h, format_args!("{b:?}{start:?}"));
+    let _ = std::fmt::Write::write_fmt(&mut h, what);
     ((h.0.finish() as u128) << 64) | h.1.finish() as u128
 }
 
 /// The rounds seeded `seeds` on `b` from `start`, those in `kept` from there and the others played
-/// by `play` (given their places in `seeds`) and kept
-fn rounds_kept(kept: &std::sync::Mutex<Option<Played>>, b: &Board, start: &RoundStart, seeds: &[u64], play: impl Fn(&[usize]) -> Vec<RoundResult>) -> Vec<RoundResult> {
+/// by `play` (given a board, a start and their places in `seeds`) and kept. They're played on what a
+/// round reads (`as_read`), so one is the same whichever board it was first asked for on (the
+/// player tells apart two copies of a card one of which was played this ante, and may then choose
+/// otherwise between plays it holds alike: 1 round in thousands)
+fn rounds_kept(kept: &std::sync::Mutex<Option<Played>>, b: &Board, start: &RoundStart, seeds: &[u64], play: impl Fn(&Board, &RoundStart, &[usize]) -> Vec<RoundResult>) -> Vec<RoundResult> {
     let lock = || kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let all = || (0..seeds.len()).collect::<Vec<_>>();
     // (the oracle's rounds are another player's: `set_oracle`)
     if ORACLE.with(std::cell::Cell::get) != 0 || lock().is_none() {
-        return play(&all());
+        return play(b, start, &all());
     }
+    let (b, start) = &as_read(b, start);
     let on = played_on(b, start);
     let mut out: Vec<Option<RoundResult>> = match lock().as_mut() {
         Some(p) => seeds.iter().map(|&s| p.get(&(on, s))).collect(),
-        None => return play(&all()),
+        None => return play(b, start, &all()),
     };
     let left: Vec<usize> = (0..seeds.len()).filter(|&i| out[i].is_none()).collect();
     if !left.is_empty() {
-        let new = play(&left);
+        let new = play(b, start, &left);
         let mut p = lock();
         for (&i, r) in left.iter().zip(new) {
             if let Some(p) = p.as_mut() {
@@ -6062,7 +6174,21 @@ fn rounds_kept(kept: &std::sync::Mutex<Option<Played>>, b: &Board, start: &Round
 /// Rounds `range` one by one, each drawing the same cards as round i of `round_odds`.
 pub fn round_results(b: &Board, start: &RoundStart, range: std::ops::Range<usize>, seed: u64) -> Vec<RoundResult> {
     let seeds: Vec<u64> = range.map(|i| seed.wrapping_add(i as u64 * 7919)).collect();
-    rounds_kept(&PLAYED, b, start, &seeds, |at| at.iter().map(|&i| sim_round(b, start, &mut Rng::new(seeds[i]))).collect())
+    rounds_kept(&PLAYED, b, start, &seeds, |b, start, at| at.iter().map(|&i| sim_round(b, start, &mut Rng::new(seeds[i]))).collect())
+}
+
+/// The rounds seeded `seeds`, each round's targets drawn first (`Board::draw_round_targets`)
+pub(crate) fn rounds_drawn(b: &Board, start: &RoundStart, seeds: &[u64]) -> Vec<RoundResult> {
+    rounds_kept(&DRAWN, b, start, seeds, |b, start, at| {
+        at.iter()
+            .map(|&i| {
+                let mut rng = Rng::new(seeds[i]);
+                let mut b = b.clone();
+                b.draw_round_targets(&start.deck, &mut rng);
+                sim_round(&b, start, &mut rng)
+            })
+            .collect()
+    })
 }
 
 /// Chance of beating a round, from `sims` simulations (same seed → same deals across boards).
@@ -6070,7 +6196,7 @@ pub fn round_results(b: &Board, start: &RoundStart, range: std::ops::Range<usize
 /// how they're split across threads.
 pub fn round_odds(b: &Board, start: &RoundStart, sims: usize, seed: u64) -> (f64, Stats) {
     let seeds: Vec<u64> = (0..sims).map(|i| seed.wrapping_add(i as u64 * 7919)).collect();
-    let results = rounds_kept(&PLAYED, b, start, &seeds, |at| crate::progress::par_chunks_split(at.len(), 16, |k| sim_round(b, start, &mut Rng::new(seeds[at[k]]))));
+    let results = rounds_kept(&PLAYED, b, start, &seeds, |b, start, at| crate::progress::par_chunks_split(at.len(), 16, |k| sim_round(b, start, &mut Rng::new(seeds[at[k]]))));
     // Win chance on score alone: Mr. Bones' one-off save is reported separately (p_saved),
     // so it doesn't make a weak board look strong.
     let wins = results.iter().filter(|r| r.won).count();
@@ -6158,7 +6284,7 @@ mod tests {
             let kept = std::sync::Mutex::new(Some(Played::default()));
             let ask = |b: &Board, start: &RoundStart, seeds: &[u64]| {
                 let played = std::cell::Cell::new(0);
-                let play = |at: &[usize]| {
+                let play = |b: &Board, start: &RoundStart, at: &[usize]| {
                     played.set(at.len());
                     at.iter().map(|&i| sim_round(b, start, &mut Rng::new(seeds[i]))).collect::<Vec<_>>()
                 };
@@ -6174,6 +6300,49 @@ mod tests {
             assert_eq!(ask(&rich, &start, &seeds), if money_read { 12 } else { 0 });
             assert_eq!(ask(&poor, &RoundStart { hands: 3, ..start.clone() }, &seeds), 12, "another start");
         }
+    }
+
+    #[test]
+    fn a_round_plays_the_same_on_what_it_reads() {
+        // Every joker (on its own and copied) and every blind, on a board with all that `as_read`
+        // takes out set: the round is the same without it. Fails if a joker, a boss or the player
+        // comes to read a field its key leaves out.
+        let data = crate::data::GameData::bundled();
+        let show = |b: &Board, s: &RoundStart, seed: u64| format!("{:?}", sim_round(b, s, &mut Rng::new(seed)));
+        let mut deck = standard_deck();
+        deck.iter_mut().step_by(3).for_each(|c| c.played_this_ante = true);
+        let full = |jokers: &[&str]| {
+            let mut b = sample_board(jokers);
+            (b.dollars, b.hands_left, b.discards_left, b.discards_used, b.hands_played) = (37.0, 1, 2, 2, 11);
+            for (i, l) in b.levels.iter_mut().enumerate() {
+                (l.played, l.played_this_round) = ((i as i64 * 5) % 7, (i as i64) % 3);
+            }
+            (b.idol, b.ancient_suit, b.castle_suit, b.mail_rank) = (Some((13, Suit::Spades)), Some(Suit::Hearts), Some(Suit::Clubs), Some(9));
+            b.most_played = Some(HandType::Pair);
+            b.jokers.iter_mut().for_each(|j| j.sell_value = 6.0);
+            b.played_ante = vec![deck[1], deck[4]];
+            b
+        };
+        let start = |blind: &str| RoundStart { deck: deck.clone(), hand_size: 8, hands: 3, discards: 2, target: 700.0, fresh: true, blind: blind.into(), ..Default::default() };
+        let mut told = 0;
+        let mut check = |b: &Board, s: &RoundStart, what: &str| {
+            let (rb, rs) = as_read(b, s);
+            told += (format!("{rb:?}") != format!("{b:?}")) as usize;
+            for seed in [5, 77] {
+                assert_eq!(show(b, s, seed), show(&rb, &rs, seed), "{what}");
+            }
+        };
+        let jokers: Vec<&str> = data.jokers().map(|c| c.key.as_str()).collect();
+        assert!(jokers.len() >= 150);
+        for j in jokers {
+            check(&full(&[j, "j_blueprint"]), &start("bl_small"), j);
+        }
+        for bl in &data.blinds {
+            check(&full(&["j_joker", "j_banner"]), &start(&bl.key), &bl.key);
+        }
+        let pool = [("bl_ox".to_string(), 700.0), ("bl_pillar".to_string(), 700.0), ("bl_hook".to_string(), 700.0)];
+        check(&full(&["j_joker"]), &RoundStart { pool: Some(pool.to_vec().into()), ..start("bl_big") }, "a boss not drawn");
+        assert!(told > 150, "{told}");
     }
 
     #[test]

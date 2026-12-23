@@ -103,6 +103,8 @@ pub fn run(save_dir: PathBuf, profile: u8, port: u16, open: bool, deadline: Opti
             let mut known_run: Option<String> = None;
             // The build the outlook was last worked out for (`build_of`): the page keeps showing it
             let mut known_build: Option<String> = None;
+            // The last shop's vouchers, with its run and ante: an ante's stay on offer until bought
+            let mut on_offer: (String, i64, Vec<save::ItemCard>) = Default::default();
             let stamp = || {
                 let p = save::run_path(&save_dir, profile);
                 let m = std::fs::metadata(&p).and_then(|m| m.modified()).ok();
@@ -198,6 +200,9 @@ pub fn run(save_dir: PathBuf, profile: u8, port: u16, open: bool, deadline: Opti
                     let body = match loaded {
                         Ok(r) => {
                             let g = gold::load(&save_dir, profile, data).ok();
+                            if let Some(shop) = &r.shop {
+                                on_offer = (r.seed.clone(), r.ante, shop.vouchers.clone());
+                            }
                             // In a blind, the quick pass first: what the play needs, in a second or
                             // two (`Options::quick`), shown while the full analysis works out the rest
                             // (the dig list, the outlook), which takes far longer, is often
@@ -231,6 +236,19 @@ pub fn run(save_dir: PathBuf, profile: u8, port: u16, open: bool, deadline: Opti
                                                 t.observe(Some(&r), current_odds(&a));
                                             }
                                             (owed, real) = (true, None);
+                                            // the shop after this round, while you play it out: its
+                                            // rounds are then there when it opens
+                                            let vouchers = if (&on_offer.0, on_offer.1) == (&r.seed, r.ante) { &on_offer.2[..] } else { &[] };
+                                            let next = a.best_play.as_ref().filter(|b| b.action == "play").map_or(&[][..], |b| &b.indices);
+                                            if let Some(shop) = balatro_advisor::ahead::shop_after(&r, data, next, vouchers) {
+                                                let mut stale = newer(m.as_ref().and_then(|x| x.1), last_fp.clone().unwrap_or_default());
+                                                let opened = || shared.lock().unwrap().details;
+                                                pace(&r, false);
+                                                advise::answer_sooner(true);
+                                                let _ = stoppable(&shared, &shop, AHEAD, move || opened() || stale(), |p| {
+                                                    advise::analyze(&shop, data, g.as_ref(), &Options { progress: Some(p), brief: true, outlook: false, ..Default::default() })
+                                                });
+                                            }
                                             continue;
                                         }
                                     }
@@ -527,6 +545,9 @@ fn planned_body(
     })
 }
 
+/// The pass on the shop a round leads to, while it's played (`ahead::shop_after`)
+const AHEAD: &str = "ahead";
+
 /// Runs an analysis of `run` (`analyse`, given its `Progress`) while a watcher thread checks
 /// every `SAVE_POLL` whether it went stale (`stale`: the game wrote another state, the plan
 /// changed) and then stops it. `pass` names it in the log. `Ok(None)` when it was stopped, `Err` when it crashed. The page
@@ -541,7 +562,10 @@ fn stoppable(
     let started = Instant::now();
     // the time limit: a blind's quick pass only (`DEFAULT_DEADLINE_S`)
     let p = Progress::with_deadline(shared.lock().unwrap().deadline.filter(|_| pass == "quick"));
-    shared.lock().unwrap().running = Some((p.clone(), Instant::now()));
+    // (the page isn't waiting for a shop worked out ahead)
+    if pass != AHEAD {
+        shared.lock().unwrap().running = Some((p.clone(), Instant::now()));
+    }
     let done = std::sync::atomic::AtomicBool::new(false);
     let out = std::thread::scope(|s| {
         s.spawn(|| {

@@ -29,7 +29,7 @@ fn main() {
         ui::run(dir, profile, PORT, true, Some(ANSWER_WITHIN), true)
     });
     if let Err(e) = started {
-        tell(&format!("Không mở được trợ lý Balatro.\n\n{e}"));
+        tell(&format!("The advisor could not start.\n\n{e}"));
     }
 }
 

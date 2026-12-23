@@ -69,6 +69,10 @@ enum Cmd {
         /// Analyse this save file instead of the profile's (e.g. one the bot wrote)
         #[arg(long)]
         file: Option<PathBuf>,
+        /// Work out this earlier save's shop ahead first, as the live page does while its round
+        /// is won and paid out (with --sooner: the rounds played for it are kept)
+        #[arg(long, value_name = "FILE")]
+        after: Vec<PathBuf>,
         /// In a blind, only what the play decision needs (much faster; for bots)
         #[arg(long)]
         quick: bool,
@@ -330,7 +334,7 @@ fn main() -> Result<()> {
                 println!("\nSaved {}. After playing it: balatro-advisor golden set {name} <score the game showed>", p.display());
             }
         }
-        Cmd::Analyze { sims, seed, file, quick, brief, sooner, no_outlook, threads, deadline, budget } => {
+        Cmd::Analyze { sims, seed, file, after, quick, brief, sooner, no_outlook, threads, deadline, budget } => {
             balatro_advisor::progress::use_threads(*threads);
             let (run, g) = match file {
                 Some(f) => (save::load(f, data)?, None),
@@ -351,6 +355,19 @@ fn main() -> Result<()> {
             balatro_advisor::advise::answer_sooner(*sooner);
             // (a budget counts the work done: the same whatever was played before)
             balatro_advisor::sim::remember_rounds(*sooner && budget.is_none());
+            for f in after {
+                let before = save::load(f, data)?;
+                // (as the page does: the play it shows is the one to come)
+                let next = before.blind_in_play().and_then(|_| balatro_advisor::advise::analyze(&before, data, g.as_ref(), &balatro_advisor::advise::Options { quick: true, ..Default::default() }).best_play);
+                let next = next.filter(|b| b.action == "play").map_or(vec![], |b| b.indices);
+                let Some(shop) = balatro_advisor::ahead::shop_after(&before, data, &next, run.shop.as_ref().map_or(&[], |s| &s.vouchers)) else {
+                    eprintln!("{}: no shop ahead", f.display());
+                    continue;
+                };
+                let ready = balatro_advisor::advise::Options { progress: Some(Progress::with_budget(None)), ..opts.clone() };
+                let a = balatro_advisor::advise::analyze(&shop, data, g.as_ref(), &ready);
+                eprintln!("{}: shop ahead worked out in {} ms, work {}", f.display(), a.elapsed_ms, a.work.unwrap_or(0));
+            }
             let a = balatro_advisor::advise::analyze(&run, data, g.as_ref(), &opts);
             println!("{}", serde_json::to_string_pretty(&a)?);
         }

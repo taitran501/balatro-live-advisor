@@ -3,7 +3,7 @@ name: build
 
 on:
   push:
-    branches: [vi]
+    branches: [main]
     paths-ignore: ["**.md"]
   workflow_dispatch:
 
@@ -40,9 +40,9 @@ jobs:
           RUSTFLAGS: "-C target-cpu=x86-64-v3"
       - uses: actions/upload-artifact@v4
         with:
-          name: balatro-tro-ly
+          name: balatro-live-advisor
           path: |
-            target/release/balatro-tro-ly.exe
+            target/release/balatro-live-advisor.exe
             target/release/balatro-advisor.exe
           if-no-files-found: error
 

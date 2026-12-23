@@ -1,12 +1,12 @@
-# Balatro advisor, Vietnamese edition
+# Balatro Live Advisor
 
 A Windows app that reads the **Balatro** run you are playing and tells you what to do next: which
 cards to play or discard, how to order your jokers, what to buy in the shop, whether to skip a
-blind. The advice sits in a small always-on-top window over the game, in Vietnamese or English.
+blind. The advice sits in a small always-on-top window over the game.
 
 This is a fork of [Timo425/balatro-advisor](https://github.com/Timo425/balatro-advisor) (MIT),
 which does the hard part: the scoring engine and the simulations. This fork turns it into a
-one-click app for players of the Vietnamese-localised game, and makes it lighter to run beside it.
+one-click app and makes it faster and lighter to run beside the game.
 
 ![The advisor in a shop at Ante 4: the blinds ahead, the jokers' shares, the shop's options ranked against the boss, and the jokers worth finding](docs/images/advisor-shop.png)
 
@@ -21,13 +21,14 @@ one-click app for players of the Vietnamese-localised game, and makes it lighter
 - **Consumables you hold**: use now (and on which cards), or keep until when.
 - **Your build**: the hand type your jokers favour, what to look for, and what is worth changing
   direction for.
-- **Details** (one click): all the numbers behind it, and an English / Tiếng Việt switch.
+- **Details** (one click): all the numbers behind it, and the language switch (English, Vietnamese).
 
 ## What this fork adds
 
-- `balatro-tro-ly.exe`: opens the window by itself, no terminal, and exits when you close it.
+- `balatro-live-advisor.exe`: opens the window by itself, no terminal, and exits when you close it.
 - A small view that shows only the next decision.
-- A Vietnamese interface. Card names come from your own install, so they match a localised game.
+- Interface translations (Vietnamese so far, `crates/cli/src/vi.js`). Card names come from your own
+  install, so they match a localised game.
 - Values for skip tags the original left out (edition tags, Top-up, Orbital, D6, Coupon and more).
 - Less waiting and less CPU, see [Speed](#speed).
 - Every build and test runs on GitHub Actions.
@@ -35,21 +36,21 @@ one-click app for players of the Vietnamese-localised game, and makes it lighter
 ## Install
 
 **Download**: open the latest successful run under
-[Actions](https://github.com/taitran501/balatro-tro-ly/actions/workflows/build.yml), and get the
-`balatro-tro-ly` artifact (GitHub asks you to sign in). It needs a CPU with AVX2 (most PCs since 2013).
+[Actions](https://github.com/taitran501/balatro-live-advisor/actions/workflows/build.yml), and get the
+`balatro-live-advisor` artifact (GitHub asks you to sign in). It needs a CPU with AVX2 (most PCs since 2013).
 
 **Or build it** with [Rust](https://rustup.rs) and the MSVC C++ build tools:
 
 ```powershell
-git clone https://github.com/taitran501/balatro-tro-ly
-cd balatro-tro-ly
+git clone https://github.com/taitran501/balatro-live-advisor
+cd balatro-live-advisor
 cargo build --release
 ```
 
-Then run `target\release\balatro-tro-ly.exe`, or make a desktop shortcut to it:
+Then run `target\release\balatro-live-advisor.exe`, or make a desktop shortcut to it:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File tools\tao-shortcut.ps1
+powershell -ExecutionPolicy Bypass -File tools\create-shortcut.ps1
 ```
 
 Start the app, then play as usual.
@@ -83,27 +84,36 @@ values are estimates, and are labelled so.
 
 ## Speed
 
-Nearly all the time goes into simulated rounds, so the fork plays fewer of them where that does not
-change the advice:
+Nearly all the time goes into simulated rounds, so the fork plays fewer of them, and plays them
+earlier, where that does not change the advice:
 
-- **No round is played twice.** The same board, deck and shuffle always give the same round, and
-  15–19% of a shop's simulation work was repeats, so results are kept in memory.
+- **The next shop is worked out before it opens.** While your last hand scores and pays out, the app
+  already knows your deck, jokers, hand levels, blinds and vouchers. It plays the rounds the shop
+  will need then, and only what is on sale is left when you get there.
+- **It predicts what the last hand changes**, such as Obelisk growing or Popcorn shrinking, so that
+  work still fits when the shop opens.
+- **No round is played twice.** The same board, deck and shuffle always give the same round, so
+  results are kept in memory (about 70 MB at most).
+- **A first ranking shows early**, marked as provisional, and the full one replaces it.
 - **Fewer rounds for what only counts as an average**, such as the ~150 jokers a later shop
   could offer.
 - **Only what is on screen.** The small view skips the tables that only Details shows.
 
-Time to the full answer in a shop, on a laptop i5-12500H with 6 of its 16 threads:
+Time to the full answer in a shop, on a laptop i5-12500H with 6 of its 16 threads and other programs
+running:
 
-| Shop | Previous build | Now | Simulation work |
+| Shop | Not prepared | Prepared during the last hand | Simulation work left |
 | --- | --- | --- | --- |
-| Ante 3 | 5.3 s | 4.0 s | −26% |
-| Ante 5 | 8.2 s | 6.6 s | −32% |
-| Ante 6, round 12 | 9.8 s | 7.6 s | −30% |
-| Ante 6, round 13 | 9.4 s | 7.3 s | −35% |
+| Ante 5, round 9 | 11.6 s | 3.3 s | −88% |
+| Ante 5, round 10 | 10.0 s | 1.7 s | −94% |
+| Ante 6, round 12 | 14.1 s | 3.5 s | −91% |
+| Ante 7, round 15 | 15.9 s | 7.7 s | −82% |
+| Ante 6, round 13 | 12.1 s | 11.4 s | −21% |
 
-Compared on 8 shops from one real run, every option kept its rank and its value moved by less than
-0.01. Going further (200 main rounds instead of 300) reordered options in 3 of 4 shops, so it stays
-at 300. Times grow when the laptop is hot and lowers its clock.
+Not every shop gains (the last row). The one after a boss gains least, since the next boss is not
+known until the round is over. Preparing takes 10–20 s, and
+moving on sooner keeps what was finished. In all the shops compared, every option had the same rank
+and value with and without preparation.
 
 The app runs below the game's priority, on at most half of the CPU's threads (about a third in a
 shop), and idles when nothing changes.
@@ -128,7 +138,6 @@ balatro-advisor whatif --sell misprint --add cavendish
 - [docs/development.md](docs/development.md): building, tests, the parity check against the game's code, the bot
 - [docs/design.md](docs/design.md): how the advice decides
 - `crates/core`: engine, simulation and advice · `crates/cli`: the app, its page and the command line
-- [HUONG-DAN.md](HUONG-DAN.md): hướng dẫn tiếng Việt (user guide in Vietnamese)
 
 The docs come from the original project, and some parts describe its own setup.
 

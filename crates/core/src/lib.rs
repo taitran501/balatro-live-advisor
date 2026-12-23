@@ -2,6 +2,7 @@
 //! balatro-advisor: read a vanilla Balatro save, score hands, value jokers.
 
 pub mod advise;
+pub mod ahead;
 pub mod bench;
 pub mod calibration;
 pub mod choices;

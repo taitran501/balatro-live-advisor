@@ -3417,10 +3417,13 @@ fn analyze_as_given(run: &RunState, data: &GameData, gold: Option<&GoldReport>, 
     // Nor where the long run counts what money past the cap buys (`past_counted`): it's built
     // again once `Spending` is valued (below), and where that one keeps or lets go your jokers
     // otherwise every option's number moves
-    if let Some(sink) = opts.first.as_ref().filter(|_| in_shop_or_pack && run.dollars <= cap && !past_counted) {
+    // An answer asked for soon (`answer_sooner`) doesn't hold it back for that: with that much
+    // money it's a first idea, what the money kept would buy not in it (`FIRST_RICH_NOTE`)
+    let rich = run.dollars > cap || past_counted;
+    if let Some(sink) = opts.first.as_ref().filter(|_| in_shop_or_pack && (!rich || sooner())) {
         let Valued { mut options, extra_money, mut later, holds, .. } = valued(true, &pool_entries, &lr, None);
         options.retain(|o| {
-            let keep = o.money_after + extra_money.get(&o.label).copied().unwrap_or(0.0) <= cap;
+            let keep = rich || o.money_after + extra_money.get(&o.label).copied().unwrap_or(0.0) <= cap;
             if !keep {
                 later.push(o.label.clone());
             }
@@ -3466,7 +3469,7 @@ fn analyze_as_given(run: &RunState, data: &GameData, gold: Option<&GoldReport>, 
                 best_play: None,
                 gold: gold.map(|g| GoldSummary { have: g.have_gold, total: g.total, this_run_counts: run.stake >= 8 }),
                 caveats: run.snapshot.caveats.clone(),
-                heuristics: analysis_notes(&ctx, run, false, holds, false, false).into_iter().chain((!pairs.sims.is_empty()).then_some(PAIR_NOTE)).chain(beside_pack.then_some(BESIDE_PACK_NOTE)).chain([FIRST_RANKING_NOTE]).collect(),
+                heuristics: analysis_notes(&ctx, run, false, holds, false, false).into_iter().chain((!pairs.sims.is_empty()).then_some(PAIR_NOTE)).chain(beside_pack.then_some(BESIDE_PACK_NOTE)).chain([FIRST_RANKING_NOTE]).chain(rich.then_some(FIRST_RICH_NOTE)).collect(),
                 save_age_secs: run.snapshot.age_secs,
                 live: run.snapshot.live,
                 order_tips: vec![],
@@ -4776,6 +4779,9 @@ const PAIR_NOTE: &str = "Two jokers on the shop's screen that the money pays for
 
 /// Said with a shop's first ranking (`FirstSink`)
 const FIRST_RANKING_NOTE: &str = "A first ranking, shown while the rest is worked out: the jokers, planets and vouchers on offer, the planets you hold, your jokers' sales and leaving (with a pack open, its joker and planet picks and skipping it), each with the numbers the full analysis gives it, ranked among themselves. Not in it yet: the reroll, the packs, tarots and a pack's playing cards (they wait on what is worked out after it: every joker's and tarot's By Ante 8 value, the planets not on offer, a pack's playing cards' own rounds), and an option that leaves you more money than the planet-level cap (what money past it buys reads those values). None is made with more money than that cap, or with a pack open when none of its picks is in it. The full analysis replaces it.";
+
+/// Added to `FIRST_RANKING_NOTE` for one made with more money than the cap (`answer_sooner`)
+const FIRST_RICH_NOTE: &str = "You have more money than the planet-level cap, and this first ranking was wanted soon: it holds every option of those kinds, without what the money past the cap would buy in later shops, so leaving can still move up once that is worked out.";
 
 /// `FIRST_RANKING_NOTE` for a first ranking given as the answer at a time limit
 /// (`TimeLimit::first_ranking`): nothing replaces it
@@ -6169,12 +6175,20 @@ fn shop_options(
     let Some(spec) = ctx.specs.get(round) else { return (vec![], vec![]) };
     let mut out = Vec::new();
 
+    // Every planet is read by a Celestial pack and The High Priestess alone (an Arcana pack may
+    // hold it): with neither in an answer that has to be brief, those on offer and held will do
+    let all_planets = !first
+        && (!ctx.opts.brief
+            || every_tarot
+            || run.shop.iter().flat_map(|s| &s.boosters).any(|b| b.key.starts_with("p_celestial"))
+            || valued_singly(run, "c_high_priestess")
+            || tarots_read(run, value::Spending::starts_at(lr)).0);
     // Planets the game can offer now
     let planets: Vec<(&crate::data::Center, HandType)> = offered_planets(data, &ctx.base)
         .into_iter()
         // (a first ranking, `first`: the planets on offer, in the open pack or held; the others
         // are read by the packs and tarots it leaves for the full one)
-        .filter(|(c, _)| !first || run.shop.iter().flat_map(|s| &s.other_cards).any(|o| o.key == c.key) || run.open_pack.iter().any(|o| o.key == c.key) || run.consumables.iter().any(|o| o.key == c.key))
+        .filter(|(c, _)| all_planets || valued_singly(run, &c.key))
         .collect();
     let planet_p: Vec<(f64, f64, Option<f64>, OptionRounds)> = par_map(&planets, |(_, h)| {
         let mut b = ctx.base.clone();
@@ -8268,21 +8282,19 @@ pub(crate) fn plain_round_cash_dealt(b: &Board, starts: &[RoundStart], n: usize,
     let jobs: Vec<(usize, &RoundStart)> = starts.iter().enumerate().collect();
     par_map(&jobs, |&(k, s)| {
         let salt = (k as u64 + 1).wrapping_mul(0x4d6f_6e65);
-        (0..n)
-            .map(|i| {
-                let mut rng = crate::engine::Rng::new(seed.wrapping_add(i as u64 * 7919) ^ salt);
-                let mut bb = b.clone();
-                let dealt = deck_of.map(|f| {
+        let seeds: Vec<u64> = (0..n).map(|i| seed.wrapping_add(i as u64 * 7919) ^ salt).collect();
+        let rounds = match deck_of {
+            Some(f) => (0..n)
+                .flat_map(|i| {
                     let d = f(k, i);
+                    let mut bb = b.clone();
                     bb.count_deck(&d);
-                    RoundStart { deck: d, ordered: true, ..s.clone() }
-                });
-                let s = dealt.as_ref().unwrap_or(s);
-                bb.draw_round_targets(&s.deck, &mut rng);
-                let r = sim::sim_round(&bb, s, &mut rng);
-                r.won.then(|| r.cash(pay.0, pay.1))
-            })
-            .collect::<Vec<_>>()
+                    sim::rounds_drawn(&bb, &RoundStart { deck: d, ordered: true, ..s.clone() }, &seeds[i..=i])
+                })
+                .collect(),
+            None => sim::rounds_drawn(b, s, &seeds),
+        };
+        rounds.into_iter().map(|r| r.won.then(|| r.cash(pay.0, pay.1))).collect::<Vec<_>>()
     })
     .into_iter()
     .flatten()
@@ -13882,6 +13894,34 @@ mod tests {
             key: "bl_small".into(), name: "Small Blind".into(), target, scored: 0.0, disabled: false, hands_seen: vec![], only_hand: None,
         });
         r
+    }
+
+    #[test]
+    fn the_shop_ahead_is_the_one_the_round_leads_to() {
+        // Two Pair wins the Small Blind: the shop after it has the hands back and the blind beaten,
+        // Obelisk grown by the hand (Pair is the most played: ×1 → ×1.2), Popcorn's 20 Mult down
+        // to 16, and no card missing. With too little to win, Obelisk is as it is (which hands
+        // come isn't known), Popcorn still shrinks. On the cash-out screen it already has. A run
+        // won at its last boss has no shop ahead.
+        let data = GameData::bundled();
+        let mut r = blind_run(&[("j_obelisk", None, None), ("j_popcorn", None, None)], "AS AH KC KD 7H 9S JC 4D", "", ("c_pluto", "Pluto", "Planet"), 300.0);
+        let level = |played: i64| serde_json::json!({ "level": 1, "chips": 20.0, "mult": 2.0, "s_chips": 20.0, "s_mult": 2.0, "l_chips": 20.0, "l_mult": 1.0, "played": played, "played_this_round": 1, "visible": true });
+        r.hand_levels = serde_json::from_value(serde_json::json!({ "Pair": level(3), "Two Pair": level(1) })).unwrap();
+        (r.hands_left, r.discards_left) = (2, 0);
+        let after = |r: &RunState| crate::ahead::shop_after(r, data, &[0, 1, 2, 3], &[]).unwrap();
+        let (shop, now) = (after(&r), |s: &RunState| (s.jokers[0].ability["x_mult"].as_f64().unwrap(), s.jokers[1].ability["mult"].as_f64().unwrap()));
+        assert_eq!(now(&shop), (1.2, 16.0));
+        assert_eq!((shop.hands_left, shop.discards_left, shop.screen, shop.blinds[0].state.as_str()), (4, 3, crate::save::Screen::Shop, "Defeated"));
+        assert_eq!((shop.hand.len(), shop.draw_pile.len(), shop.hand_levels["Two Pair"].played), (0, 52, 2));
+        r.current_blind.as_mut().unwrap().target = 1e6;
+        assert_eq!(now(&after(&r)), (1.0, 16.0));
+        r.screen = crate::save::Screen::RoundEval;
+        assert_eq!(now(&after(&r)), (1.0, 20.0));
+        let mut last = blind_run(&[], "AS AH KC KD 7H 9S JC 4D", "", ("c_pluto", "Pluto", "Planet"), 300.0);
+        last.ante = last.win_ante;
+        last.blinds[0].state = "Defeated".into();
+        last.blinds[2].state = "Current".into();
+        assert!(crate::ahead::shop_after(&last, data, &[0, 1, 2, 3], &[]).is_none());
     }
 
     #[test]

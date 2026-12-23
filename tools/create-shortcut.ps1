@@ -1,12 +1,12 @@
-﻿# Makes a desktop shortcut, "Trợ lý Balatro", to the built app.
+# Makes a desktop shortcut, "Balatro Live Advisor", to the built app.
 $ErrorActionPreference = "Stop"
-$exe = Join-Path (Split-Path $PSScriptRoot) "target\release\balatro-tro-ly.exe"
+$exe = Join-Path (Split-Path $PSScriptRoot) "target\release\balatro-live-advisor.exe"
 if (-not (Test-Path $exe)) { throw "Not built yet: run 'cargo build --release' first." }
-$link = Join-Path ([Environment]::GetFolderPath("Desktop")) "Trợ lý Balatro.lnk"
+$link = Join-Path ([Environment]::GetFolderPath("Desktop")) "Balatro Live Advisor.lnk"
 $s = (New-Object -ComObject WScript.Shell).CreateShortcut($link)
 $s.TargetPath = $exe
 $s.WorkingDirectory = Split-Path $exe
-$s.Description = "Balatro advisor"
+$s.Description = "Balatro Live Advisor"
 # The game's icon, if it's found
 $game = Join-Path ${env:ProgramFiles(x86)} "Steam\steamapps\common\Balatro\Balatro.exe"
 if (Test-Path $game) { $s.IconLocation = "$game,0" }
