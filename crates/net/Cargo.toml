@@ -1,0 +1,15 @@
+[package]
+name = "balatro-net"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "AnteZero's policy network, run on the CPU on a saved game"
+
+[dependencies]
+balatro-advisor = { path = "../core" }
+serde_json.workspace = true
+# The simulator the network was trained on: it turns a state into the network's input
+sim = { git = "https://github.com/namecallfilter/antezero", rev = "c6f68bf3b03fcf972fc743361aeb56b7f9a90a18" }
+matrixmultiply = "0.3"
+libm = "0.2"

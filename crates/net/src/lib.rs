@@ -1,0 +1,155 @@
+//! The move AnteZero's network (namecallfilter/antezero, MIT) makes from a saved game. One
+//! choice takes about ten milliseconds of one core.
+
+mod dump;
+mod model;
+
+use std::collections::HashMap;
+use std::path::Path;
+
+use balatro_advisor::lua::Value;
+use serde_json::{Value as J, json};
+use sim::game::Game;
+use sim::obs::{self, ObsBuf, Op, OpOptions};
+use sim::{Action, CardMask};
+
+/// The scored plays the network was trained to be offered; it never skips a blind.
+const OPTIONS: OpOptions = OpOptions { candidates: 8, allow_skip: false };
+
+pub struct Net {
+    net: model::Net,
+}
+
+impl Net {
+    /// From the file `tools/export_weights.py` writes.
+    pub fn load(path: &Path) -> Result<Net, String> {
+        let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok(Net { net: model::Net::read(&bytes)? })
+    }
+
+    /// The network's action in this state.
+    fn action(&self, g: &mut Game) -> Option<Action> {
+        g.update_derived();
+        let mut buf = ObsBuf::new();
+        let mut previews = Vec::new();
+        let preview = obs::build_preview(g, &mut previews);
+        let lay = obs::encode_with(g, &mut buf.as_mut(), false, preview);
+        let mut list: Vec<Op> = Vec::new();
+        obs::ops(g, &lay, OPTIONS, &mut list);
+        obs::order_gain(g, &mut list);
+        let ops: Vec<i32> = list.iter().flat_map(|o| o.ints()).collect();
+        let ops_f: Vec<f32> = list.iter().flat_map(|o| o.feats).collect();
+        let choice = self.net.choose(&model::Input {
+            tok_i: &buf.tok_i,
+            tok_f: &buf.tok_f,
+            glob_i: &buf.glob_i,
+            glob_f: &buf.glob_f,
+            ops: &ops,
+            ops_f: &ops_f,
+            n_tokens: lay.n_tokens,
+            n_hand: lay.hand,
+        })?;
+        obs::decode(g, list.get(choice.op)?, CardMask::from_bits(choice.cards), u8::try_from(choice.dest).ok())
+    }
+
+    /// The move for the save read: `{"verb", "what", "cards"}`, or `{"error"}`.
+    pub fn advise(&self, save: &Value) -> J {
+        self.try_advise(save).unwrap_or_else(|e| json!({ "error": e }))
+    }
+
+    fn try_advise(&self, save: &Value) -> Result<J, String> {
+        let state = dump::state_dump(save).ok_or("not a state to choose in")?;
+        let parsed = sim::json::parse(&state.to_string()).map_err(|e| format!("state dump: {e}"))?;
+        let mut g = Game::from_dump(&parsed).map_err(|e| e.to_string())?;
+        g.set_tracing(false);
+
+        let names: HashMap<i64, String> = save
+            .get("cardAreas")
+            .table()
+            .into_iter()
+            .flat_map(|t| &t.entries)
+            .flat_map(|(_, area)| area.get("cards").list())
+            .filter_map(|c| Some((c.get("sort_id").int()?, label(c))))
+            .collect();
+
+        // Sorting or reordering the hand is no move to the player: take it and ask again.
+        let mut code = String::new();
+        for _ in 0..8 {
+            let action = self.action(&mut g).ok_or("no move")?;
+            code = action.to_string();
+            if !matches!(code.split(' ').next(), Some("sort" | "move_hand")) {
+                break;
+            }
+            g.step(action).map_err(|e| e.to_string())?;
+        }
+        let now: J = serde_json::from_str(&g.to_dump().to_string()).map_err(|e| e.to_string())?;
+        Ok(words(&code, &now, &names))
+    }
+}
+
+/// A card's name as the player reads it.
+fn label(c: &Value) -> String {
+    let base = c.get("base");
+    let called = c.get("label").str().unwrap_or("?");
+    let (Some(suit), Some(value)) = (base.get("suit").str(), base.get("value").str()) else {
+        return called.to_string();
+    };
+    let rank = match value {
+        "Jack" => "J",
+        "Queen" => "Q",
+        "King" => "K",
+        "Ace" => "A",
+        other => other,
+    };
+    let suit = match suit {
+        "Spades" => "♠",
+        "Hearts" => "♥",
+        "Clubs" => "♣",
+        "Diamonds" => "♦",
+        other => other,
+    };
+    if c.get("ability").get("set").str() == Some("Default") { format!("{rank}{suit}") } else { format!("{rank}{suit} ({called})") }
+}
+
+/// An action code ("play 5", "buy 1") as the move it is, with the names of its cards.
+fn words(code: &str, now: &J, names: &HashMap<i64, String>) -> J {
+    let mut parts = code.split(' ');
+    let op = parts.next().unwrap_or_default();
+    let n: Vec<u64> = parts.filter_map(|p| p.parse().ok()).collect();
+    let first = n.first().copied().unwrap_or(0);
+    let at = |area: &str, i: u64| -> String {
+        let area = if area == "consumeables" { "consumables" } else { area };
+        now[area][i as usize]["sort_id"].as_i64().and_then(|id| names.get(&id)).cloned().unwrap_or_else(|| "?".to_string())
+    };
+    let hand = |mask: u64| -> Vec<String> { (0..64).filter(|i| mask >> i & 1 == 1).map(|i| at("hand", i)).collect() };
+    let targets = || n.get(1).map(|&m| hand(m)).unwrap_or_default();
+    let simple = match op {
+        "select" => Some("Play the blind"),
+        "skip" => Some("Skip the blind"),
+        "reroll" => Some("Reroll the shop"),
+        "reroll_boss" => Some("Reroll the boss"),
+        "end_shop" => Some("Next round"),
+        "cash_out" => Some("Cash out"),
+        "skip_pack" => Some("Skip the pack"),
+        _ => None,
+    };
+    if let Some(verb) = simple {
+        return json!({ "verb": verb });
+    }
+    match op {
+        "play" => json!({"verb": "Play", "cards": hand(first)}),
+        "discard" => json!({"verb": "Discard", "cards": hand(first)}),
+        "buy" => json!({"verb": "Buy", "what": at("shop_jokers", first)}),
+        "buy_use" => json!({"verb": "Buy and use", "what": at("shop_jokers", first), "cards": targets()}),
+        "redeem" => json!({"verb": "Buy", "what": at("shop_vouchers", first)}),
+        "open" => json!({"verb": "Open", "what": at("shop_booster", first)}),
+        "sell_joker" => json!({"verb": "Sell", "what": at("jokers", first)}),
+        "sell_consumable" => json!({"verb": "Sell", "what": at("consumeables", first)}),
+        "use" => json!({"verb": "Use", "what": at("consumeables", first), "cards": targets()}),
+        "pick" => json!({"verb": "Pick", "what": at("pack_cards", first), "cards": targets()}),
+        "move_joker" => json!({"verb": "Move", "what": format!("{} to place {}", at("jokers", first), n.get(1).copied().unwrap_or(0) + 1)}),
+        "move_hand" => json!({"verb": "Move", "what": format!("{} to place {}", at("hand", first), n.get(1).copied().unwrap_or(0) + 1)}),
+        "sort" => json!({"verb": "Sort the hand", "what": if first != 0 { "by suit" } else { "by rank" }}),
+        _ => json!({ "verb": code }),
+    }
+}

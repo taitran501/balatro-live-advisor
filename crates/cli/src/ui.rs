@@ -69,7 +69,9 @@ pub fn run(save_dir: PathBuf, profile: u8, port: u16, open: bool, deadline: Opti
             std::process::exit(0);
         });
     }
-    let (second, only) = second_opinion(save_dir.clone(), profile);
+    let network = network(save_dir.clone(), profile);
+    let only = network.is_some();
+    let network = network.unwrap_or_default();
     let shared = Arc::new(Mutex::new(Shared { body: r#"{"status":"starting"}"#.into(), deadline, ..Default::default() }));
 
     let beat_dir = save_dir.clone();
@@ -86,7 +88,7 @@ pub fn run(save_dir: PathBuf, profile: u8, port: u16, open: bool, deadline: Opti
         tx
     });
     // Watcher: poll the save's mtime; re-analyse after it settles (the game writes several times).
-    // With the other adviser alone (`only`) nothing is analysed here.
+    // With the network's weights there (`only`) nothing is analysed here.
     if only {
         shared.lock().unwrap().body = r#"{"status":"net"}"#.into();
     } else {
@@ -444,9 +446,9 @@ pub fn run(save_dir: PathBuf, profile: u8, port: u16, open: bool, deadline: Opti
                 });
                 // (the answer itself only when the page hasn't got it yet)
                 let data = if have == format!("{boot}-{}", s.version) { "null" } else { s.body.as_str() };
-                let other = second.lock().unwrap().clone().unwrap_or_else(|| "null".to_string());
+                let net = network.lock().unwrap().clone().unwrap_or_else(|| "null".to_string());
                 let body = format!(
-                    r#"{{"second":{other},"boot":"{boot}","version":{},"busy":{},"fresh":{},"running":{running},"game_seen_secs":{seen},"high_contrast":{high_contrast},"data":{}}}"#,
+                    r#"{{"net":{net},"boot":"{boot}","version":{},"busy":{},"fresh":{},"running":{running},"game_seen_secs":{seen},"high_contrast":{high_contrast},"data":{}}}"#,
                     s.version, s.busy, !s.outdated, data
                 );
                 tiny_http::Response::from_string(body).with_header(header("Content-Type", "application/json"))
@@ -458,33 +460,16 @@ pub fn run(save_dir: PathBuf, profile: u8, port: u16, open: bool, deadline: Opti
     Ok(())
 }
 
-/// Another program's move for the game's state, shown by the small view. It's named in
-/// `second-opinion.json` (next to the calibration log): `{"command": [program, args...]}`. Given a
-/// save's path per line, it answers each with a line of JSON. With `"only": true` its move is the
-/// only advice: the engine here analyses nothing, so it costs the computer almost nothing. Returns
-/// its latest answer, and whether it's the only one (never when it couldn't be started).
-fn second_opinion(save_dir: PathBuf, profile: u8) -> (Arc<Mutex<Option<String>>>, bool) {
+/// The network's move for the game's state, shown by the small view. With its weights in
+/// `net.bin` (next to the calibration log; `tools/export_weights.py`) it's the only advice: the
+/// engine here analyses nothing, so it costs the computer almost nothing. Returns where its
+/// latest answer is kept, or nothing without the weights.
+fn network(save_dir: PathBuf, profile: u8) -> Option<Arc<Mutex<Option<String>>>> {
+    let dir = balatro_advisor::calibration::default_dir()?;
+    let net = balatro_net::Net::load(&dir.join("net.bin")).ok()?;
     let answer = Arc::new(Mutex::new(None));
-    let none = (answer.clone(), false);
-    let Some(dir) = balatro_advisor::calibration::default_dir() else { return none };
-    let Some(config) = std::fs::read(dir.join("second-opinion.json")).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()) else {
-        return none;
-    };
-    let Some(command) = config.get("command").and_then(|c| serde_json::from_value::<Vec<String>>(c.clone()).ok()) else { return none };
-    let only = config.get("only").and_then(|o| o.as_bool()).unwrap_or(false);
-    let Some((program, args)) = command.split_first() else { return none };
-    let mut run = std::process::Command::new(program);
-    run.args(args).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null());
-    // no console window of its own (CREATE_NO_WINDOW)
-    #[cfg(windows)]
-    std::os::windows::process::CommandExt::creation_flags(&mut run, 0x0800_0000);
-    let Ok(mut child) = run.spawn() else { return none };
-    let (Some(mut to), Some(from)) = (child.stdin.take(), child.stdout.take()) else { return none };
     let shown = answer.clone();
     std::thread::spawn(move || {
-        let mut from = std::io::BufReader::new(from);
-        // (a copy, so the game can't rewrite it while it's read)
-        let copy = dir.join("second-opinion.jkr");
         let mut last = None;
         loop {
             std::thread::sleep(SAVE_POLL);
@@ -493,30 +478,21 @@ fn second_opinion(save_dir: PathBuf, profile: u8) -> (Arc<Mutex<Option<String>>>
             if last.as_ref() == Some(&now) {
                 continue;
             }
-            last = Some(now);
             *shown.lock().unwrap() = None;
+            // (the game writes several times)
             std::thread::sleep(Duration::from_millis(150));
-            if std::fs::copy(&path, &copy).is_err() {
-                continue;
+            let Ok(save) = balatro_advisor::jkr::read(&path) else { continue };
+            last = Some(now);
+            // (the history the watcher would keep)
+            if let Ok(r) = save::load(&path, GameData::bundled()) {
+                keep_history(&path, &r);
             }
-            // (the history the watcher would keep, when there's no watcher)
-            if only {
-                if let Ok(r) = save::load(&copy, GameData::bundled()) {
-                    keep_history(&path, &r);
-                }
-            }
-            let mut line = String::new();
-            let asked = std::io::Write::write_all(&mut to, format!("{}\n", copy.display()).as_bytes()).is_ok();
-            if !asked || std::io::BufRead::read_line(&mut from, &mut line).map_or(true, |n| n == 0) {
-                break;
-            }
-            // (only JSON reaches the page)
-            *shown.lock().unwrap() = serde_json::from_str::<serde_json::Value>(&line).ok().map(|v| v.to_string());
+            // (a state the simulator trips over must not end the thread)
+            let advice = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| net.advise(&save)));
+            *shown.lock().unwrap() = Some(advice.map_or_else(|_| r#"{"error":"failed"}"#.to_string(), |v| v.to_string()));
         }
-        *shown.lock().unwrap() = Some(r#"{"error":"stopped"}"#.to_string());
-        let _ = child.kill();
     });
-    (answer, only)
+    Some(answer)
 }
 
 /// The chance to win the blind being played, as the analysis has it (for the calibration log)

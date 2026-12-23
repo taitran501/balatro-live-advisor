@@ -30,6 +30,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// The network's move for each save file named on a line of standard input, as a line of JSON
+    Net {
+        /// The weights file (`tools/export_weights.py`)
+        weights: PathBuf,
+    },
     /// Gold Stake sticker progress
     Gold,
     /// The parsed run state
@@ -234,6 +239,18 @@ fn main() -> Result<()> {
     };
 
     match &cli.cmd {
+        Cmd::Net { weights } => {
+            let net = balatro_net::Net::load(weights).map_err(anyhow::Error::msg)?;
+            for line in std::io::stdin().lines() {
+                let started = std::time::Instant::now();
+                let out = match balatro_advisor::jkr::read(std::path::Path::new(line?.trim())) {
+                    Ok(save) => net.advise(&save),
+                    Err(e) => serde_json::json!({ "error": e.to_string() }),
+                };
+                println!("{out}");
+                eprintln!("{} ms", started.elapsed().as_millis());
+            }
+        }
         Cmd::Gold => {
             let dir = dir()?;
             let r = gold::load(&dir, profile(&dir), data)?;
