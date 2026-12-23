@@ -68,6 +68,17 @@ pub fn shop_after(run: &RunState, data: &GameData, next: &[usize], vouchers: &[I
     Some(r)
 }
 
+/// Whether the cards at `next` win the round in play
+pub fn wins(run: &RunState, data: &GameData, next: &[usize]) -> bool {
+    let Some(left) = run.current_blind.as_ref().map(|b| b.target - b.scored) else { return false };
+    if next.is_empty() || next.iter().any(|&i| i >= run.hand.len()) {
+        return false;
+    }
+    let played: Vec<_> = next.iter().map(|&i| run.hand[i]).collect();
+    let held: Vec<_> = (0..run.hand.len()).filter(|i| !next.contains(i)).map(|i| run.hand[i]).collect();
+    crate::sim::board_after(&Board::from_run(run, data), &played, &held).2 >= left
+}
+
 /// The run's jokers and hands played after the cards at `next` are played, if that wins the round;
 /// as they are if it doesn't (the hands after it aren't known)
 fn play_next(r: &mut RunState, data: &GameData, next: &[usize]) {

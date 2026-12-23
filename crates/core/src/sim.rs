@@ -6051,7 +6051,8 @@ pub fn remember_rounds(on: bool) {
 /// - Your money: Bull and Bootstraps read it, no other joker does (`engine::score`), nor a boss
 ///   (The Ox and The Tooth take some).
 /// - On a fresh round, what its start sets again (`Board::new_round`, `play_round`): hands and
-///   discards left and used, each hand's plays this round.
+///   discards left and used, each hand's plays this round, the cards left in the deck (8 fewer
+///   with a pack open, its hand dealt).
 /// - There too, what only some jokers and bosses read, without them: the hands played (Loyalty
 ///   Card), each hand's plays in the run (Supernova, Obelisk), the round targets (The Idol,
 ///   Ancient Joker, Castle, Mail-In Rebate), the most played hand (The Ox), what a joker sells for
@@ -6071,7 +6072,7 @@ fn as_read(b: &Board, start: &RoundStart) -> (Board, RoundStart) {
     if !start.fresh {
         return (b, start);
     }
-    (b.hands_left, b.discards_left, b.discards_used) = (0, 0, 0);
+    (b.hands_left, b.discards_left, b.discards_used, b.deck_remaining) = (0, 0, 0, 0);
     for l in &mut b.levels {
         l.played_this_round = 0;
     }

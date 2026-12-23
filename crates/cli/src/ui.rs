@@ -240,7 +240,10 @@ pub fn run(save_dir: PathBuf, profile: u8, port: u16, open: bool, deadline: Opti
                                             // rounds are then there when it opens
                                             let vouchers = if (&on_offer.0, on_offer.1) == (&r.seed, r.ante) { &on_offer.2[..] } else { &[] };
                                             let next = a.best_play.as_ref().filter(|b| b.action == "play").map_or(&[][..], |b| &b.indices);
-                                            if let Some(shop) = balatro_advisor::ahead::shop_after(&r, data, next, vouchers) {
+                                            // (only as the round is won: after any other hand the
+                                            // next one changes what that shop finds)
+                                            let ending = paid || balatro_advisor::ahead::wins(&r, data, next);
+                                            if let Some(shop) = ending.then(|| balatro_advisor::ahead::shop_after(&r, data, next, vouchers)).flatten() {
                                                 let mut stale = newer(m.as_ref().and_then(|x| x.1), last_fp.clone().unwrap_or_default());
                                                 let opened = || shared.lock().unwrap().details;
                                                 pace(&r, false);
